@@ -4,8 +4,15 @@ import logoBanner from "../assets/3XAMER_BannerLogo.png";
 import uploadIcon from "../assets/upload-simple.svg";
 import downloadIcon from "../assets/download-simple.svg";
 import zipIcon from "../assets/file-zip.svg";
+import {
+  ContentBounds,
+  cropCanvasToBounds,
+  isEditableTarget,
+  measureCanvasBounds,
+} from "./canvasUtils";
 import { LiveryCompositor } from "./glCompositor";
 import InspectModal from "./InspectModal";
+import { perfMark, perfSetMeta } from "./perf";
 import {
   AircraftManifest,
   AppMode,
@@ -32,7 +39,9 @@ import {
 } from "./zipLoader";
 
 const THUMB_MAX_DIM = 640;
-const HERO_WIDE_CUSTOM_MAX_DIM = 2048;
+// Bump to 2048 if you want sharper overview side cards on high-DPI monitors.
+const HERO_WIDE_MAX_DIM = 1600;
+const LIVERY_BLEND: LiveryBlend = "replace";
 
 const HERO_VIEW_ORDER = ["left", "top", "right", "bottom"] as const;
 const STRIP_VIEW_ORDER = [
@@ -56,73 +65,13 @@ function nextGroupId(existing: LiveryGroupDef[]): string {
   return `group_${n}`;
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  if (tag === "TEXTAREA" || tag === "SELECT") return true;
-  if (tag === "INPUT") {
-    const type = (target as HTMLInputElement).type.toLowerCase();
-    return !["checkbox", "radio", "button", "submit", "file"].includes(type);
-  }
-  return false;
-}
-
-function autoCropCanvasAlpha(canvas: HTMLCanvasElement, padRatio = 0.06): void {
-  const w = canvas.width;
-  const h = canvas.height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx || w === 0 || h === 0) return;
-
-  const { data } = ctx.getImageData(0, 0, w, h);
-  let minX = w;
-  let minY = h;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < h; y++) {
-    const row = y * w * 4;
-    for (let x = 0; x < w; x++) {
-      if (data[row + x * 4 + 3] > 8) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-
-  if (maxX < minX || maxY < minY) return;
-
-  const bw = maxX - minX + 1;
-  const bh = maxY - minY + 1;
-  const padX = Math.round(bw * padRatio);
-  const padY = Math.round(bh * padRatio);
-  const sx = Math.max(0, minX - padX);
-  const sy = Math.max(0, minY - padY);
-  const sw = Math.min(w - sx, bw + padX * 2);
-  const sh = Math.min(h - sy, bh + padY * 2);
-
-  if (sw >= w * 0.96 && sh >= h * 0.96) return;
-
-  const tmp = document.createElement("canvas");
-  tmp.width = sw;
-  tmp.height = sh;
-  const tctx = tmp.getContext("2d");
-  if (!tctx) return;
-  tctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-
-  canvas.width = sw;
-  canvas.height = sh;
-  ctx.drawImage(tmp, 0, 0);
-}
-
 export default function App() {
   const compositorRef = useRef<LiveryCompositor | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const cardCanvasRefs = useRef<Record<string, HTMLCanvasElement | null>>({});
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const cardOpenBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const cropBoundsRef = useRef<Map<string, ContentBounds | null>>(new Map());
 
   const [pkg, setPkg] = useState<LoadedPackage | null>(null);
   const [pkgVersion, setPkgVersion] = useState(0);
@@ -147,7 +96,6 @@ export default function App() {
   const [readyViews, setReadyViews] = useState<Record<string, boolean>>({});
   const [mode, setMode] = useState<RenderMode>("flat");
   const [baseFallback, setBaseFallback] = useState<BaseFallback>("base");
-  const [liveryBlend] = useState<LiveryBlend>("replace");
   const [liveryVersion, setLiveryVersion] = useState(0);
   const [activeView, setActiveView] = useState<ViewDef | null>(null);
   const [selectedViewId, setSelectedViewId] = useState<string | null>(null);
@@ -370,14 +318,30 @@ export default function App() {
     });
   }, [orderedViews.all]);
 
+  const isModalOpen = activeView !== null;
+  const isModalOpenRef = useRef(isModalOpen);
+  const gridDirtyRef = useRef(false);
+  const [gridTick, setGridTick] = useState(0);
+
+  useEffect(() => {
+    isModalOpenRef.current = isModalOpen;
+    if (!isModalOpen && gridDirtyRef.current) {
+      gridDirtyRef.current = false;
+      setGridTick((t) => t + 1);
+    }
+  }, [isModalOpen]);
+
   useEffect(() => {
     const comp = compositorRef.current;
     if (!pkg || !comp) return;
+    if (isModalOpenRef.current) {
+      gridDirtyRef.current = true;
+      return;
+    }
 
     let cancelled = false;
     const { width, height } = pkg.manifest.resolution;
-    const hasCustom = Boolean(pkg.manifest.customization);
-    const heroCap = hasCustom ? Math.min(maxTexSize, HERO_WIDE_CUSTOM_MAX_DIM) : maxTexSize;
+    const heroCap = Math.min(maxTexSize, HERO_WIDE_MAX_DIM);
     const heroScale = Math.min(1, heroCap / Math.max(width, height));
     const heroW = Math.max(64, Math.round(width * heroScale));
     const heroH = Math.max(64, Math.round(height * heroScale));
@@ -388,6 +352,7 @@ export default function App() {
 
     (async () => {
       setBusyText(highlightSheetIds ? "Highlighting…" : "Updating previews…");
+      const tGrid = performance.now();
       try {
         for (const view of orderedViews.all) {
           if (cancelled) break;
@@ -412,14 +377,26 @@ export default function App() {
             effectiveBaseFallback,
             shadingModel,
             highlightSheetIds,
-            "replace"
+            LIVERY_BLEND,
+            pkg.manifest.resolution
           );
           if (isHeroWide) {
-            autoCropCanvasAlpha(canvas, 0.06);
+            const bKey = `${pkgVersion}:${view.id}:${targetW}x${targetH}:${activeLayerIdsKey}`;
+            let bounds = cropBoundsRef.current.get(bKey);
+            if (bounds === undefined) {
+              const tCrop = performance.now();
+              bounds = measureCanvasBounds(canvas, 0.06);
+              cropBoundsRef.current.set(bKey, bounds);
+              perfMark("crop", view.id, performance.now() - tCrop);
+            }
+            if (bounds) cropCanvasToBounds(canvas, bounds);
           }
           if (!cancelled) {
             setReadyViews((prev) => (prev[view.id] ? prev : { ...prev, [view.id]: true }));
           }
+        }
+        if (!cancelled) {
+          perfMark("grid", "render-all-views", performance.now() - tGrid);
         }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
@@ -438,17 +415,32 @@ export default function App() {
     shadingModel,
     liveryVersion,
     highlightSheetIds,
-    liveryBlend,
     activeLayerIdsKey,
+    gridTick,
   ]);
 
   const handleZipFile = async (file: File) => {
     setError(null);
     setBusyText("Validating ZIP package…");
+    const tZip = performance.now();
     try {
       const validated = await loadAndValidatePackage(file);
+      perfMark("zip", "total-load", performance.now() - tZip);
+      perfSetMeta({
+        aircraftName: validated.manifest.aircraft_name,
+        schemaVersion: validated.manifest.schema_version,
+        resolution: validated.manifest.resolution,
+        viewCount: validated.manifest.views.length,
+        sheetCount: validated.manifest.uv_sheets.length,
+        layerCount: Object.keys(validated.manifest.customization?.layers ?? {}).length,
+        shadingModel: validated.manifest.shading_model ?? "legacy_ao",
+        hasBaseTextures: validated.hasBaseTextures,
+        hasDepthTextures: validated.hasDepthTextures,
+        checksumStatus: validated.checksumStatus,
+      });
       compositorRef.current?.clearAllLiveries();
       compositorRef.current?.clearViewCache();
+      cropBoundsRef.current.clear();
       setReadyViews({});
       setLoadedSheets({});
       setLoadedGroups({});
@@ -556,12 +548,18 @@ export default function App() {
 
   const handleRenameGroup = (groupId: string, label: string) => {
     setLiveryGroups((prev) => prev.map((g) => (g.id === groupId ? { ...g, label } : g)));
+    setHighlightTarget((prev) =>
+      prev?.type === "group" && prev.id === groupId ? { ...prev, label } : prev
+    );
     setConfigDirty(true);
   };
 
   const handleDeleteGroup = (groupId: string) => {
     const target = liveryGroups.find((g) => g.id === groupId);
-    if (target && target.sheet_ids.length > 0) {
+    const hadLoadedLivery = Boolean(
+      target && target.sheet_ids.some((id) => id in loadedSheets)
+    );
+    if (target && hadLoadedLivery) {
       compositorRef.current?.clearLiverySheets(target.sheet_ids);
       setLoadedSheets((prev) => {
         const copy = { ...prev };
@@ -583,13 +581,15 @@ export default function App() {
   };
 
   const handleAssignSheetToGroup = (sheetId: number, targetGroupId: string) => {
-    compositorRef.current?.clearLiverySheet(sheetId);
-    setLoadedSheets((prev) => {
-      if (!(sheetId in prev)) return prev;
-      const copy = { ...prev };
-      delete copy[sheetId];
-      return copy;
-    });
+    const hadLoadedLivery = sheetId in loadedSheets;
+    if (hadLoadedLivery) {
+      compositorRef.current?.clearLiverySheet(sheetId);
+      setLoadedSheets((prev) => {
+        const copy = { ...prev };
+        delete copy[sheetId];
+        return copy;
+      });
+    }
     const oldGroup = sheetToGroup.get(sheetId);
     if (oldGroup && oldGroup.id !== targetGroupId && oldGroup.sheet_ids.length === 1) {
       setLoadedGroups((prev) => {
@@ -607,7 +607,9 @@ export default function App() {
         return { ...g, sheet_ids: without };
       })
     );
-    setLiveryVersion((v) => v + 1);
+    if (hadLoadedLivery) {
+      setLiveryVersion((v) => v + 1);
+    }
     setConfigDirty(true);
   };
 
@@ -694,7 +696,8 @@ export default function App() {
         effectiveBaseFallback,
         shadingModel,
         highlightSheetIds,
-        liveryBlend
+        LIVERY_BLEND,
+        pkg.manifest.resolution
       );
       triggerBlobDownload(
         blob,
@@ -1417,7 +1420,7 @@ export default function App() {
           compositor={compositorRef.current}
           mode={mode}
           baseFallback={effectiveBaseFallback}
-          liveryBlend={liveryBlend}
+          liveryBlend={LIVERY_BLEND}
           hasBaseTextures={pkg.hasBaseTextures}
           shadingModel={shadingModel}
           highlightSheetIds={highlightSheetIds}

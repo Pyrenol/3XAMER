@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { perfMark } from "./perf";
 import {
   AircraftManifest,
   ChecksumStatus,
@@ -9,9 +10,17 @@ import {
 
 const SUPPORTED_SCHEMAS = new Set(["1.0", "1.1", "2.0"]);
 const FORBIDDEN_3D_EXTS = [".blend", ".obj", ".fbx", ".glb", ".gltf", ".dae", ".stl"];
+const EXTRACT_CONCURRENCY = 6;
 
-async function sha256Hex(blob: Blob): Promise<string> {
-  const buf = await blob.arrayBuffer();
+function guessMimeType(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "application/octet-stream";
+}
+
+async function sha256Hex(buf: ArrayBuffer): Promise<string> {
   const hash = await window.crypto.subtle.digest("SHA-256", buf);
   return Array.from(new Uint8Array(hash))
     .map((b) => b.toString(16).padStart(2, "0"))
@@ -70,11 +79,13 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
   }
 
   let zip: JSZip;
+  const tOpen = performance.now();
   try {
     zip = await JSZip.loadAsync(file);
   } catch {
     throw new Error(`"${file.name}" is corrupted or not a valid ZIP archive.`);
   }
+  perfMark("zip", "JSZip.loadAsync", performance.now() - tOpen);
 
   const allPaths = Object.keys(zip.files).filter((p) => !zip.files[p].dir);
 
@@ -282,23 +293,45 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
 
   const fileBlobs = new Map<string, Blob>();
   const entries = Array.from(requiredPaths, (path) => [path, zip.file(path)!] as const);
-  const blobs = await Promise.all(entries.map(([, entry]) => entry.async("blob")));
-  entries.forEach(([path], i) => {
-    fileBlobs.set(path, blobs[i]);
-  });
+  const hasFilesMap = isObject(manifest.files);
+  const canVerify = hasFilesMap && Boolean(window.crypto && window.crypto.subtle);
+  const expectedHashes = hasFilesMap ? (manifest.files as Record<string, unknown>) : null;
+  const mismatched: string[] = [];
 
-  let checksumStatus: ChecksumStatus = "not-provided";
-  if (isObject(manifest.files)) {
-    if (window.crypto && window.crypto.subtle) {
-      const mismatched: string[] = [];
-      for (const [path, expectedHex] of Object.entries(manifest.files)) {
-        const blob = fileBlobs.get(path);
-        if (!blob || typeof expectedHex !== "string") continue;
-        const actualHex = await sha256Hex(blob);
-        if (actualHex !== expectedHex.toLowerCase()) {
-          mismatched.push(path);
+  const tExtract = performance.now();
+  let nextIdx = 0;
+  const workerCount = Math.min(EXTRACT_CONCURRENCY, entries.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= entries.length) break;
+        const [path, entry] = entries[idx];
+        const expectedHex = expectedHashes?.[path];
+        if (canVerify && typeof expectedHex === "string") {
+          const buf = await entry.async("arraybuffer");
+          const actualHex = await sha256Hex(buf);
+          if (actualHex !== expectedHex.toLowerCase()) {
+            mismatched.push(path);
+          }
+          fileBlobs.set(path, new Blob([buf], { type: guessMimeType(path) }));
+        } else {
+          const blob = await entry.async("blob");
+          fileBlobs.set(path, blob);
         }
       }
+    })
+  );
+  perfMark(
+    "zip",
+    `extract+${canVerify ? "sha256" : "raw"} (${entries.length} files)`,
+    performance.now() - tExtract
+  );
+
+  let checksumStatus: ChecksumStatus = "not-provided";
+  if (hasFilesMap) {
+    if (canVerify) {
       if (mismatched.length > 0) {
         throw new Error(
           `Integrity check failed (SHA-256 mismatch) for: ${mismatched.slice(0, 5).join(", ")}.`
