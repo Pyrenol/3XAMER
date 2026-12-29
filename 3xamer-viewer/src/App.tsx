@@ -1,0 +1,1340 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import logoBanner from "../assets/3XAMER_BannerLogo.png";
+import uploadIcon from "../assets/upload-simple.svg";
+import downloadIcon from "../assets/download-simple.svg";
+import zipIcon from "../assets/file-zip.svg";
+import { LiveryCompositor } from "./glCompositor";
+import InspectModal from "./InspectModal";
+import {
+  AircraftManifest,
+  AppMode,
+  BaseFallback,
+  LiveryBlend,
+  LiveryGroupDef,
+  LoadedPackage,
+  makePreviewFilename,
+  RenderMode,
+  safeSlug,
+  ShadingModel,
+  triggerBlobDownload,
+  ViewDef,
+  MODE_OPTIONS,
+} from "./types";
+import {
+  exportUpdatedZip,
+  loadAndValidatePackage,
+  sanitizeLiveryGroups,
+} from "./zipLoader";
+
+const THUMB_MAX_DIM = 640;
+
+const HERO_VIEW_ORDER = ["left", "top", "right", "bottom"] as const;
+const STRIP_VIEW_ORDER = [
+  "front",
+  "rear",
+  "iso_front_top_left",
+  "iso_front_top_right",
+  "iso_rear_bottom_left",
+  "iso_rear_bottom_right",
+] as const;
+
+type HighlightTarget =
+  | { type: "sheet"; id: number; label: string }
+  | { type: "group"; id: string; label: string }
+  | null;
+
+function nextGroupId(existing: LiveryGroupDef[]): string {
+  const taken = new Set(existing.map((g) => g.id));
+  let n = existing.length + 1;
+  while (taken.has(`group_${n}`)) n++;
+  return `group_${n}`;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const type = (target as HTMLInputElement).type.toLowerCase();
+    return !["checkbox", "radio", "button", "submit", "file"].includes(type);
+  }
+  return false;
+}
+
+function autoCropCanvasAlpha(canvas: HTMLCanvasElement, padRatio = 0.06): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx || w === 0 || h === 0) return;
+
+  const { data } = ctx.getImageData(0, 0, w, h);
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      if (data[row + x * 4 + 3] > 8) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return;
+
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  const padX = Math.round(bw * padRatio);
+  const padY = Math.round(bh * padRatio);
+  const sx = Math.max(0, minX - padX);
+  const sy = Math.max(0, minY - padY);
+  const sw = Math.min(w - sx, bw + padX * 2);
+  const sh = Math.min(h - sy, bh + padY * 2);
+
+  // Skip cropping if it already fills most of the frame
+  if (sw >= w * 0.96 && sh >= h * 0.96) return;
+
+  const tmp = document.createElement("canvas");
+  tmp.width = sw;
+  tmp.height = sh;
+  const tctx = tmp.getContext("2d");
+  if (!tctx) return;
+  tctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+  canvas.width = sw;
+  canvas.height = sh;
+  ctx.drawImage(tmp, 0, 0);
+}
+
+export default function App() {
+  const compositorRef = useRef<LiveryCompositor | null>(null);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const cardCanvasRefs = useRef<Record<string, HTMLCanvasElement | null>>({});
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const cardOpenBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const [pkg, setPkg] = useState<LoadedPackage | null>(null);
+  const [pkgVersion, setPkgVersion] = useState(0);
+  const [appMode, setAppMode] = useState<AppMode>("preview");
+  const [maxTexSize, setMaxTexSize] = useState<number>(4096);
+  const [error, setError] = useState<string | null>(null);
+  const [busyText, setBusyText] = useState<string | null>(null);
+  const [savingZip, setSavingZip] = useState(false);
+  const [downloadingViewId, setDownloadingViewId] = useState<string | null>(null);
+  const [dragOverZip, setDragOverZip] = useState(false);
+
+  const [loadedSheets, setLoadedSheets] = useState<Record<number, string>>({});
+  const [loadedGroups, setLoadedGroups] = useState<Record<string, string>>({});
+  const [liveryGroups, setLiveryGroups] = useState<LiveryGroupDef[]>([]);
+  const [manifestName, setManifestName] = useState("");
+  const [newGroupName, setNewGroupName] = useState("");
+  const [configDirty, setConfigDirty] = useState(false);
+  const [highlightTarget, setHighlightTarget] = useState<HighlightTarget>(null);
+  const [showUnassigned, setShowUnassigned] = useState(false);
+
+  const [readyViews, setReadyViews] = useState<Record<string, boolean>>({});
+  const [mode, setMode] = useState<RenderMode>("flat");
+  const [baseFallback, setBaseFallback] = useState<BaseFallback>("base");
+  const [liveryBlend] = useState<LiveryBlend>("replace");
+  const [liveryVersion, setLiveryVersion] = useState(0);
+  const [activeView, setActiveView] = useState<ViewDef | null>(null);
+  const [selectedViewId, setSelectedViewId] = useState<string | null>(null);
+  
+  const [previewBg, setPreviewBg] = useState<"dark" | "light">(() => {
+    try {
+      return window.localStorage.getItem("3xamer_preview_bg") === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("3xamer_preview_bg", previewBg);
+    } catch {
+      // ignore storage errors in restricted contexts
+    }
+  }, [previewBg]);
+
+  const shadingModel: ShadingModel =
+    pkg?.manifest.shading_model === "unlit"
+      ? "unlit"
+      : pkg?.manifest.shading_model === "direct_lambert"
+      ? "direct_lambert"
+      : "legacy_ao";
+  const effectiveBaseFallback: BaseFallback = pkg?.hasBaseTextures ? baseFallback : "clay";
+  const currentAircraftName = pkg ? manifestName.trim() || pkg.manifest.aircraft_name : "";
+
+  const orderedViews = useMemo(() => {
+    if (!pkg) {
+      return {
+        hero: [] as ViewDef[],
+        strip: [] as ViewDef[],
+        extra: [] as ViewDef[],
+        all: [] as ViewDef[],
+      };
+    }
+    const byId = new Map(pkg.manifest.views.map((v) => [v.id, v]));
+    const hero: ViewDef[] = [];
+    const strip: ViewDef[] = [];
+    const used = new Set<string>();
+
+    for (const id of HERO_VIEW_ORDER) {
+      const v = byId.get(id);
+      if (v) {
+        hero.push(v);
+        used.add(id);
+      }
+    }
+    for (const id of STRIP_VIEW_ORDER) {
+      const v = byId.get(id);
+      if (v) {
+        strip.push(v);
+        used.add(id);
+      }
+    }
+    const extra = pkg.manifest.views.filter((v) => !used.has(v.id));
+    return { hero, strip, extra, all: [...hero, ...strip, ...extra] };
+  }, [pkg]);
+
+  const sheetToGroup = useMemo(() => {
+    const map = new Map<number, LiveryGroupDef>();
+    for (const g of liveryGroups) {
+      for (const sId of g.sheet_ids) {
+        map.set(sId, g);
+      }
+    }
+    return map;
+  }, [liveryGroups]);
+
+  const sheetNameById = useMemo(() => {
+    const map = new Map<number, string>();
+    if (pkg) {
+      for (const s of pkg.manifest.uv_sheets) {
+        map.set(s.sheet_id, s.name);
+      }
+    }
+    return map;
+  }, [pkg]);
+
+  const unassignedSheets = useMemo(() => {
+    if (!pkg) return [];
+    return pkg.manifest.uv_sheets.filter((s) => !sheetToGroup.has(s.sheet_id));
+  }, [pkg, sheetToGroup]);
+
+  const highlightSheetIds = useMemo<number[] | undefined>(() => {
+    if (appMode !== "config" || !highlightTarget) return undefined;
+    if (highlightTarget.type === "sheet") return [highlightTarget.id];
+    const grp = liveryGroups.find((g) => g.id === highlightTarget.id);
+    if (!grp || grp.sheet_ids.length === 0) return undefined;
+    return grp.sheet_ids;
+  }, [appMode, highlightTarget, liveryGroups]);
+
+  useEffect(() => {
+    try {
+      const comp = new LiveryCompositor(() => {
+        setError(
+          "WebGL2 context was lost (likely out of GPU memory). Reload the page and try a lower resolution if this repeats."
+        );
+      });
+      compositorRef.current = comp;
+      setMaxTexSize(comp.getMaxTextureSize());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    return () => {
+      compositorRef.current?.dispose();
+      compositorRef.current = null;
+    };
+  }, []);
+
+  // Keep selected card synced with the view currently inspected in the modal
+  useEffect(() => {
+    if (activeView) {
+      setSelectedViewId(activeView.id);
+    }
+  }, [activeView]);
+
+  // Arrow-key navigation across preview cards when modal is closed
+  useEffect(() => {
+    if (!pkg || activeView) return;
+
+    const getNextGridViewId = (currentId: string | null, key: string): string | null => {
+      const all = orderedViews.all;
+      if (all.length === 0) return null;
+
+      const currentIdx = currentId ? all.findIndex((v) => v.id === currentId) : -1;
+      if (currentIdx === -1) return all[0].id;
+
+      if (key === "ArrowRight") {
+        return all[(currentIdx + 1) % all.length].id;
+      }
+      if (key === "ArrowLeft") {
+        return all[(currentIdx - 1 + all.length) % all.length].id;
+      }
+
+      const hero = orderedViews.hero;
+      const strip = orderedViews.strip;
+      const heroIdx = hero.findIndex((v) => v.id === currentId);
+      const stripIdx = strip.findIndex((v) => v.id === currentId);
+
+      if (key === "ArrowDown") {
+        if (heroIdx === 0 && hero[2]) return hero[2].id; // left -> right
+        if (heroIdx === 1 && hero[3]) return hero[3].id; // top -> bottom
+        if (heroIdx === 2 && strip[0]) return strip[0].id; // right -> front
+        if (heroIdx === 3 && strip[strip.length - 1]) {
+          return strip[strip.length - 1].id; // bottom -> rightmost strip card
+        }
+        return null;
+      }
+
+      if (key === "ArrowUp") {
+        if (heroIdx === 2 && hero[0]) return hero[0].id; // right -> left
+        if (heroIdx === 3 && hero[1]) return hero[1].id; // bottom -> top
+        if (stripIdx !== -1) {
+          return stripIdx >= Math.max(1, strip.length - 2)
+            ? hero[3]?.id ?? hero[1]?.id ?? null
+            : hero[2]?.id ?? hero[0]?.id ?? null;
+        }
+        return null;
+      }
+
+      return null;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (
+        e.key !== "ArrowLeft" &&
+        e.key !== "ArrowRight" &&
+        e.key !== "ArrowUp" &&
+        e.key !== "ArrowDown"
+      ) {
+        return;
+      }
+      if (isEditableTarget(e.target)) return;
+
+      // Let Up/Down scroll the sidebar normally when focus is inside it
+      const insideSidebar = e.target instanceof Node && sidebarRef.current?.contains(e.target);
+      if (insideSidebar && (e.key === "ArrowUp" || e.key === "ArrowDown")) return;
+
+      const nextId = getNextGridViewId(selectedViewId, e.key);
+      if (!nextId) return;
+      e.preventDefault();
+      setSelectedViewId(nextId);
+      cardOpenBtnRefs.current[nextId]?.focus({ preventScroll: true });
+      cardRefs.current[nextId]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pkg, activeView, orderedViews, selectedViewId]);
+
+  const handlePrevView = useCallback(() => {
+    setActiveView((current) => {
+      if (!current || orderedViews.all.length <= 1) return current;
+      const idx = orderedViews.all.findIndex((v) => v.id === current.id);
+      const nextIdx =
+        idx === -1 ? 0 : (idx - 1 + orderedViews.all.length) % orderedViews.all.length;
+      return orderedViews.all[nextIdx];
+    });
+  }, [orderedViews.all]);
+
+  const handleNextView = useCallback(() => {
+    setActiveView((current) => {
+      if (!current || orderedViews.all.length <= 1) return current;
+      const idx = orderedViews.all.findIndex((v) => v.id === current.id);
+      const nextIdx = idx === -1 ? 0 : (idx + 1) % orderedViews.all.length;
+      return orderedViews.all[nextIdx];
+    });
+  }, [orderedViews.all]);
+
+  useEffect(() => {
+    const comp = compositorRef.current;
+    if (!pkg || !comp) return;
+
+    let cancelled = false;
+    const { width, height } = pkg.manifest.resolution;
+    const clampedW = Math.min(width, maxTexSize);
+    const clampedH = Math.min(height, maxTexSize);
+
+    const thumbScale = Math.min(1, THUMB_MAX_DIM / Math.max(width, height));
+    const thumbW = Math.max(64, Math.round(width * thumbScale));
+    const thumbH = Math.max(64, Math.round(height * thumbScale));
+
+    (async () => {
+      setBusyText(highlightSheetIds ? "Highlighting…" : "Updating previews…");
+      try {
+        for (const view of orderedViews.all) {
+          if (cancelled) break;
+          const canvas = cardCanvasRefs.current[view.id];
+          if (!canvas) continue;
+
+          const isHeroWide = view.id === "left" || view.id === "right";
+          // Use full clamped resolution for left/right so zoomed crops stay crisp.
+          // (If 8K packages ever feel slow, swap clampedW/H for a 4096 cap.)
+          const targetW = isHeroWide ? clampedW : thumbW;
+          const targetH = isHeroWide ? clampedH : thumbH;
+
+          if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
+          }
+          await comp.renderViewToCanvas(
+            view,
+            pkg.fileBlobs,
+            canvas,
+            mode,
+            effectiveBaseFallback,
+            shadingModel,
+            highlightSheetIds,
+            "replace"
+          );
+          if (isHeroWide) {
+            autoCropCanvasAlpha(canvas, 0.06);
+          }
+          if (!cancelled) {
+            setReadyViews((prev) => (prev[view.id] ? prev : { ...prev, [view.id]: true }));
+          }
+        }
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!cancelled) setBusyText(null);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pkgVersion, mode, effectiveBaseFallback, shadingModel, liveryVersion, highlightSheetIds, liveryBlend]);
+
+  const handleZipFile = async (file: File) => {
+    setError(null);
+    setBusyText("Validating ZIP package…");
+    try {
+      const validated = await loadAndValidatePackage(file);
+      compositorRef.current?.clearAllLiveries();
+      compositorRef.current?.clearViewCache();
+      setReadyViews({});
+      setLoadedSheets({});
+      setLoadedGroups({});
+      setHighlightTarget(null);
+      setActiveView(null);
+      setSelectedViewId(
+        validated.manifest.views.find((v) => v.id === "left")?.id ??
+          validated.manifest.views[0]?.id ??
+          null
+      );
+      setManifestName(validated.manifest.aircraft_name);
+      setLiveryGroups(validated.manifest.livery_groups ?? []);
+      setConfigDirty(false);
+      setShowUnassigned((validated.manifest.livery_groups?.length ?? 0) === 0);
+      setBaseFallback(validated.hasBaseTextures ? "base" : "clay");
+      setMode(validated.manifest.shading_model === "unlit" ? "flat" : "cel");
+      setPkg(validated);
+      setPkgVersion((v) => v + 1);
+      setLiveryVersion((v) => v + 1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyText(null);
+    }
+  };
+
+  // --- Preview mode livery handlers ---
+  const handleLiveryUploadSheet = async (sheetId: number, file: File) => {
+    const comp = compositorRef.current;
+    if (!pkg || !comp) return;
+    setError(null);
+    try {
+      await comp.setLiverySheet(sheetId, file, pkg.manifest.uv_mode);
+      setLoadedSheets((prev) => ({ ...prev, [sheetId]: file.name }));
+      setLiveryVersion((v) => v + 1);
+    } catch (e) {
+      setError(
+        `Failed to load image "${file.name}": ${e instanceof Error ? e.message : String(e)}`
+      );
+    }
+  };
+
+  const handleClearSheet = (sheetId: number) => {
+    compositorRef.current?.clearLiverySheet(sheetId);
+    setLoadedSheets((prev) => {
+      const copy = { ...prev };
+      delete copy[sheetId];
+      return copy;
+    });
+    setLiveryVersion((v) => v + 1);
+  };
+
+  const handleLiveryUploadGroup = async (group: LiveryGroupDef, file: File) => {
+    const comp = compositorRef.current;
+    if (!pkg || !comp || group.sheet_ids.length === 0) return;
+    setError(null);
+    try {
+      await comp.setLiverySheets(group.sheet_ids, file, pkg.manifest.uv_mode);
+      setLoadedGroups((prev) => ({ ...prev, [group.id]: file.name }));
+      setLoadedSheets((prev) => {
+        const copy = { ...prev };
+        for (const id of group.sheet_ids) copy[id] = file.name;
+        return copy;
+      });
+      setLiveryVersion((v) => v + 1);
+    } catch (e) {
+      setError(
+        `Failed to load image "${file.name}": ${e instanceof Error ? e.message : String(e)}`
+      );
+    }
+  };
+
+  const handleClearGroup = (group: LiveryGroupDef) => {
+    compositorRef.current?.clearLiverySheets(group.sheet_ids);
+    setLoadedGroups((prev) => {
+      const copy = { ...prev };
+      delete copy[group.id];
+      return copy;
+    });
+    setLoadedSheets((prev) => {
+      const copy = { ...prev };
+      for (const id of group.sheet_ids) delete copy[id];
+      return copy;
+    });
+    setLiveryVersion((v) => v + 1);
+  };
+
+  const handleClearAllLiveries = () => {
+    compositorRef.current?.clearAllLiveries();
+    setLoadedSheets({});
+    setLoadedGroups({});
+    setLiveryVersion((v) => v + 1);
+  };
+
+  // --- Config Editor handlers ---
+  const handleAddGroup = () => {
+    const trimmed = newGroupName.trim();
+    const label = trimmed || `Group ${liveryGroups.length + 1}`;
+    const id = nextGroupId(liveryGroups);
+    setLiveryGroups((prev) => [...prev, { id, label, sheet_ids: [] }]);
+    setNewGroupName("");
+    setConfigDirty(true);
+  };
+
+  const handleRenameGroup = (groupId: string, label: string) => {
+    setLiveryGroups((prev) => prev.map((g) => (g.id === groupId ? { ...g, label } : g)));
+    setConfigDirty(true);
+  };
+
+  const handleDeleteGroup = (groupId: string) => {
+    const target = liveryGroups.find((g) => g.id === groupId);
+    if (target && target.sheet_ids.length > 0) {
+      compositorRef.current?.clearLiverySheets(target.sheet_ids);
+      setLoadedSheets((prev) => {
+        const copy = { ...prev };
+        for (const id of target.sheet_ids) delete copy[id];
+        return copy;
+      });
+      setLiveryVersion((v) => v + 1);
+    }
+    setLiveryGroups((prev) => prev.filter((g) => g.id !== groupId));
+    setLoadedGroups((prev) => {
+      const copy = { ...prev };
+      delete copy[groupId];
+      return copy;
+    });
+    if (highlightTarget?.type === "group" && highlightTarget.id === groupId) {
+      setHighlightTarget(null);
+    }
+    setConfigDirty(true);
+  };
+
+  const handleAssignSheetToGroup = (sheetId: number, targetGroupId: string) => {
+    compositorRef.current?.clearLiverySheet(sheetId);
+    setLoadedSheets((prev) => {
+      if (!(sheetId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[sheetId];
+      return copy;
+    });
+    const oldGroup = sheetToGroup.get(sheetId);
+    if (oldGroup && oldGroup.id !== targetGroupId && oldGroup.sheet_ids.length === 1) {
+      setLoadedGroups((prev) => {
+        const copy = { ...prev };
+        delete copy[oldGroup.id];
+        return copy;
+      });
+    }
+    setLiveryGroups((prev) =>
+      prev.map((g) => {
+        const without = g.sheet_ids.filter((id) => id !== sheetId);
+        if (g.id === targetGroupId) {
+          return { ...g, sheet_ids: [...without, sheetId].sort((a, b) => a - b) };
+        }
+        return { ...g, sheet_ids: without };
+      })
+    );
+    setLiveryVersion((v) => v + 1);
+    setConfigDirty(true);
+  };
+
+  const buildUpdatedManifest = (): AircraftManifest => {
+    if (!pkg) throw new Error("No package loaded.");
+    return {
+      ...pkg.manifest,
+      aircraft_name: manifestName.trim() || pkg.manifest.aircraft_name,
+      livery_groups: liveryGroups,
+    };
+  };
+
+  const handleDownloadManifestJson = () => {
+    if (!pkg) return;
+    const manifest = buildUpdatedManifest();
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], {
+      type: "application/json",
+    });
+    triggerBlobDownload(blob, `${safeSlug(manifest.aircraft_name)}_manifest.json`);
+    setConfigDirty(false);
+  };
+
+  const handleDownloadUpdatedZip = async () => {
+    if (!pkg || savingZip) return;
+    setError(null);
+    setSavingZip(true);
+    try {
+      const manifest = buildUpdatedManifest();
+      const zipBlob = await exportUpdatedZip(manifest, pkg.fileBlobs);
+      const nameChanged = manifest.aircraft_name !== pkg.manifest.aircraft_name;
+      const baseName = nameChanged
+        ? safeSlug(manifest.aircraft_name)
+        : pkg.zipName.replace(/(_grouped)?\.zip$/i, "");
+      const outZipName = `${baseName}_grouped.zip`;
+      triggerBlobDownload(zipBlob, outZipName);
+      setPkg({ ...pkg, manifest, zipName: outZipName });
+      setManifestName(manifest.aircraft_name);
+      setConfigDirty(false);
+    } catch (e) {
+      setError(`Failed to save ZIP: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSavingZip(false);
+    }
+  };
+
+  const handleImportManifestJson = async (file: File) => {
+    if (!pkg) return;
+    setError(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+      const validIds = new Set(pkg.manifest.uv_sheets.map((s) => s.sheet_id));
+      const importedGroups = sanitizeLiveryGroups(parsed.livery_groups, validIds);
+      setLiveryGroups(importedGroups);
+      if (typeof parsed.aircraft_name === "string" && parsed.aircraft_name.trim()) {
+        setManifestName(parsed.aircraft_name.trim());
+      }
+      compositorRef.current?.clearAllLiveries();
+      setLoadedSheets({});
+      setLiveryVersion((v) => v + 1);
+      setLoadedGroups({});
+      setHighlightTarget(null);
+      setConfigDirty(true);
+    } catch {
+      setError(`Failed to import "${file.name}": invalid JSON or manifest format.`);
+    }
+  };
+
+  const handleDownloadView = async (view: ViewDef) => {
+    const comp = compositorRef.current;
+    if (!pkg || !comp || downloadingViewId) return;
+    setError(null);
+    setDownloadingViewId(view.id);
+    try {
+      const outW = Math.min(pkg.manifest.resolution.width, maxTexSize);
+      const outH = Math.min(pkg.manifest.resolution.height, maxTexSize);
+      const blob = await comp.renderViewToBlob(
+        view,
+        pkg.fileBlobs,
+        outW,
+        outH,
+        mode,
+        effectiveBaseFallback,
+        shadingModel,
+        highlightSheetIds,
+        liveryBlend
+      );
+      triggerBlobDownload(
+        blob,
+        makePreviewFilename(currentAircraftName, view.id, mode, outW, outH)
+      );
+    } catch (e) {
+      setError(`Download failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setDownloadingViewId(null);
+    }
+  };
+
+  const renderPreviewCard = (view: ViewDef, variant: "hero-wide" | "hero-side" | "strip") => {
+    const isSelected = selectedViewId === view.id;
+    return (
+      <div
+        key={view.id}
+        ref={(el) => {
+          cardRefs.current[view.id] = el;
+        }}
+        className={`preview-card ${variant} ${isSelected ? "selected" : ""}`}
+      >
+        <button
+          ref={(el) => {
+            cardOpenBtnRefs.current[view.id] = el;
+          }}
+          type="button"
+          className="preview-open"
+          onFocus={() => setSelectedViewId(view.id)}
+          onClick={() => {
+            setSelectedViewId(view.id);
+            setActiveView(view);
+          }}
+          title="Click or press Enter to inspect at full resolution"
+        >
+          <div className={`preview-img checker ${previewBg === "light" ? "checker-light" : ""}`}>
+            <canvas
+              ref={(el) => {
+                cardCanvasRefs.current[view.id] = el;
+              }}
+              style={{ display: readyViews[view.id] ? "block" : "none" }}
+            />
+            {!readyViews[view.id] && <span className="placeholder">Rendering…</span>}
+          </div>
+        </button>
+        <div className="preview-label">
+          <div className="preview-label-text">
+            <span title={view.label}>{view.label}</span>
+            <span className="tag">{view.category}</span>
+          </div>
+          <button
+            type="button"
+            className="btn small"
+            disabled={downloadingViewId !== null}
+            onClick={() => handleDownloadView(view)}
+            title="Download full-resolution PNG"
+          >
+            <img src={downloadIcon} alt="" className="ui-icon" />
+            {downloadingViewId === view.id ? "…" : "PNG"}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const hasLoadedAnyLivery = Object.keys(loadedSheets).length > 0;
+  const exceedsGpuMax =
+    pkg !== null &&
+    (pkg.manifest.resolution.width > maxTexSize || pkg.manifest.resolution.height > maxTexSize);
+  const activeViewIndex = activeView
+    ? Math.max(
+        0,
+        orderedViews.all.findIndex((v) => v.id === activeView.id)
+      )
+    : 0;
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-left">
+          <div className="brand">
+            <img
+              src={logoBanner}
+              alt="3XAMER Viewer — WebGL2 ST-map viewer for SALTAIRE"
+              className="nav-logo"
+            />
+          </div>
+          {pkg && (
+            <div className="segmented mode-switch">
+              <button
+                className={appMode === "preview" ? "active" : ""}
+                onClick={() => setAppMode("preview")}
+              >
+                Preview
+              </button>
+              <button
+                className={appMode === "config" ? "active" : ""}
+                onClick={() => setAppMode("config")}
+              >
+                Config Editor{configDirty ? " *" : ""}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="topbar-actions">
+          {pkg && (
+            <>
+              <div className="segmented">
+                {MODE_OPTIONS.map((m) => {
+                  const unavailable =
+                    shadingModel === "unlit" && (m.id === "cel" || m.id === "smooth");
+                  return (
+                    <button
+                      key={m.id}
+                      className={mode === m.id ? "active" : ""}
+                      disabled={unavailable}
+                      title={
+                        unavailable
+                          ? "Re-export with Include Cel Shading Pass enabled to use shadows"
+                          : undefined
+                      }
+                      onClick={() => setMode(m.id)}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {pkg.hasBaseTextures && (
+                <>
+                  <div className="segmented" title="Fallback for unloaded UV slots">
+                    <button
+                      className={baseFallback === "base" ? "active" : ""}
+                      onClick={() => setBaseFallback("base")}
+                    >
+                      Base
+                    </button>
+                    <button
+                      className={baseFallback === "clay" ? "active" : ""}
+                      onClick={() => setBaseFallback("clay")}
+                    >
+                      Clay
+                    </button>
+                  </div>
+                  {/* {baseFallback === "base" && (
+                    <div className="segmented" title="How custom liveries blend over base.png">
+                      <button
+                        className={liveryBlend === "replace" ? "active" : ""}
+                        onClick={() => setLiveryBlend("replace")}
+                      >
+                        Replace
+                      </button>
+                      <button
+                        className={liveryBlend === "multiply" ? "active" : ""}
+                        onClick={() => setLiveryBlend("multiply")}
+                      >
+                        Mul Base
+                      </button>
+                    </div>
+                  )} */}
+                </>
+              )}
+              <div className="segmented" title="Preview background backdrop">
+                <button
+                  className={previewBg === "dark" ? "active" : ""}
+                  onClick={() => setPreviewBg("dark")}
+                >
+                  Dark
+                </button>
+                <button
+                  className={previewBg === "light" ? "active" : ""}
+                  onClick={() => setPreviewBg("light")}
+                >
+                  Light
+                </button>
+              </div>
+              <label className="btn">
+                <img src={zipIcon} alt="" className="ui-icon" />
+                Load ZIP
+                <input
+                  type="file"
+                  accept=".zip"
+                  hidden
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleZipFile(f);
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+            </>
+          )}
+        </div>
+      </header>
+
+      {error && (
+        <div className="error-banner">
+          <span>{error}</span>
+          <button onClick={() => setError(null)}>Dismiss</button>
+        </div>
+      )}
+
+      {!pkg ? (
+        <div
+          className={`dropzone-wrap ${dragOverZip ? "dragover" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragOverZip) setDragOverZip(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+              setDragOverZip(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOverZip(false);
+            const f = e.dataTransfer.files?.[0];
+            if (f) handleZipFile(f);
+          }}
+        >
+          <div className={`dropzone ${dragOverZip ? "dragover" : ""}`}>
+            <img src={zipIcon} alt="" className="ui-icon lg" />
+            <h2>
+              Drop an exported 3XAMER <code>.zip</code> package anywhere
+            </h2>
+            <p>
+              Requires <code>manifest.json</code> (schema v1.0 / v1.1) and all 10 rendered views.
+              Raw 3D models are rejected.
+            </p>
+            <label className="btn primary">
+              Browse ZIP File
+              <input
+                type="file"
+                accept=".zip"
+                hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleZipFile(f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+            {busyText && <p className="busy">{busyText}</p>}
+          </div>
+        </div>
+      ) : (
+        <div className="workspace">
+          <aside className="sidebar" ref={sidebarRef}>
+            <div className="meta-card">
+              <h2>{currentAircraftName}</h2>
+              <div className="meta-pills">
+                <span className="pill">
+                  {pkg.manifest.resolution.width} × {pkg.manifest.resolution.height}
+                </span>
+                <span className="pill">
+                  {pkg.manifest.uv_sheets.length}{" "}
+                  {pkg.manifest.sheet_grouping === "mesh" ? "meshes" : "materials"}
+                </span>
+                <span className="pill">{liveryGroups.length} grp</span>
+                <span className="pill">Fwd: {pkg.manifest.forward_axis}</span>
+                {exceedsGpuMax && (
+                  <span className="pill warn">Clamped {maxTexSize}px</span>
+                )}
+              </div>
+              {busyText && <div className="busy-inline">{busyText}</div>}
+            </div>
+
+            {appMode === "preview" ? (
+              <>
+                <div className="slots-header">
+                  <h3>{liveryGroups.length > 0 ? "Livery Groups" : "UV Texture Slots"}</h3>
+                  {hasLoadedAnyLivery && (
+                    <button className="btn small" onClick={handleClearAllLiveries}>
+                      Reset All
+                    </button>
+                  )}
+                </div>
+
+                {liveryGroups.length === 0 ? (
+                  <p className="hint">
+                    No groups configured yet. Switch to{" "}
+                    <button
+                      type="button"
+                      className="inline-link"
+                      onClick={() => setAppMode("config")}
+                    >
+                      Config Editor
+                    </button>{" "}
+                    to group materials (e.g. Fuselage, Wings) into single texture slots.
+                  </p>
+                ) : (
+                  <div className="slot-list">
+                    {liveryGroups.map((group) => {
+                      const fileName = loadedGroups[group.id];
+                      const empty = group.sheet_ids.length === 0;
+                      return (
+                        <div
+                          key={group.id}
+                          className={`slot-card ${fileName ? "loaded" : ""}`}
+                          onDragOver={(e) => {
+                            if (!empty) e.preventDefault();
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            if (empty) return;
+                            const f = e.dataTransfer.files?.[0];
+                            if (f) handleLiveryUploadGroup(group, f);
+                          }}
+                        >
+                          <div className="slot-head">
+                            <span className="slot-id">{group.sheet_ids.length} mat</span>
+                            <strong>{group.label}</strong>
+                          </div>
+                          <div className="slot-mats">
+                            {empty
+                              ? "No materials assigned (edit in Config Editor)"
+                              : group.sheet_ids
+                                  .map((id) => sheetNameById.get(id) ?? `#${id}`)
+                                  .join(", ")}
+                          </div>
+                          <div className="slot-sub">
+                            {fileName
+                              ? fileName
+                              : effectiveBaseFallback === "base"
+                              ? "Using original base texture"
+                              : "Showing neutral clay"}
+                          </div>
+                          <div className="slot-actions">
+                            <label className={`btn small ${empty ? "disabled-label" : ""}`}>
+                              <img src={uploadIcon} alt="" className="ui-icon" />
+                              {fileName ? "Replace / Reload" : "Upload Livery"}
+                              <input
+                                type="file"
+                                accept="image/*"
+                                disabled={empty}
+                                hidden
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (f) handleLiveryUploadGroup(group, f);
+                                  e.target.value = "";
+                                }}
+                              />
+                            </label>
+                            {fileName && (
+                              <button
+                                className="btn small"
+                                onClick={() => handleClearGroup(group)}
+                              >
+                                {effectiveBaseFallback === "base" ? "Reset" : "Clear"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {unassignedSheets.length > 0 && (
+                  <div className="unassigned-section">
+                    <button
+                      type="button"
+                      className="btn small full-width"
+                      onClick={() => setShowUnassigned((v) => !v)}
+                    >
+                      {showUnassigned ? "Hide" : "Show"} Unassigned Materials (
+                      {unassignedSheets.length})
+                    </button>
+                    {showUnassigned && (
+                      <div className="slot-list" style={{ marginTop: 10 }}>
+                        {unassignedSheets.map((sheet) => {
+                          const fileName = loadedSheets[sheet.sheet_id];
+                          return (
+                            <div
+                              key={sheet.sheet_id}
+                              className={`slot-card ${fileName ? "loaded" : ""}`}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                const f = e.dataTransfer.files?.[0];
+                                if (f) handleLiveryUploadSheet(sheet.sheet_id, f);
+                              }}
+                            >
+                              <div className="slot-head">
+                                <span className="slot-id">#{sheet.sheet_id}</span>
+                                <strong>{sheet.name}</strong>
+                              </div>
+                              <div className="slot-sub">
+                                {fileName
+                                  ? fileName
+                                  : effectiveBaseFallback === "base"
+                                  ? "Using original base texture"
+                                  : "Showing neutral clay"}
+                              </div>
+                              <div className="slot-actions">
+                                <label className="btn small">
+                                  {fileName ? "Replace" : "Upload Image"}
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    hidden
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      if (f) handleLiveryUploadSheet(sheet.sheet_id, f);
+                                      e.target.value = "";
+                                    }}
+                                  />
+                                </label>
+                                {fileName && (
+                                  <button
+                                    className="btn small"
+                                    onClick={() => handleClearSheet(sheet.sheet_id)}
+                                  >
+                                    {effectiveBaseFallback === "base" ? "Reset" : "Clear"}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="config-editor">
+                <div className="config-save-box">
+                  <label className="config-field">
+                    <span className="field-label">Manifest / Aircraft Name</span>
+                    <input
+                      type="text"
+                      value={manifestName}
+                      placeholder={pkg.manifest.aircraft_name}
+                      onChange={(e) => {
+                        setManifestName(e.target.value);
+                        setConfigDirty(true);
+                      }}
+                    />
+                    <span className="field-hint">
+                      Exports JSON as <code>{safeSlug(currentAircraftName)}_manifest.json</code>.
+                      The file inside the ZIP remains <code>manifest.json</code>.
+                    </span>
+                  </label>
+
+                  <button
+                    className="btn primary small full-width"
+                    disabled={savingZip}
+                    onClick={handleDownloadUpdatedZip}
+                  >
+                    {savingZip ? "Repacking ZIP…" : "Download Updated ZIP"}
+                  </button>
+                  <div className="config-save-row">
+                    <button className="btn small" onClick={handleDownloadManifestJson}>
+                      Export JSON
+                    </button>
+                    <label className="btn small">
+                      Import JSON
+                      <input
+                        type="file"
+                        accept=".json,application/json"
+                        hidden
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleImportManifestJson(f);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {configDirty && (
+                    <div className="dirty-note">Unsaved config changes</div>
+                  )}
+                </div>
+
+                {highlightTarget && (
+                  <div className="highlight-banner">
+                    <span>Highlighting: {highlightTarget.label}</span>
+                    <button className="btn small" onClick={() => setHighlightTarget(null)}>
+                      Clear
+                    </button>
+                  </div>
+                )}
+
+                <div className="slots-header">
+                  <h3>Livery Groups ({liveryGroups.length})</h3>
+                </div>
+                <div className="add-group-row">
+                  <input
+                    type="text"
+                    placeholder="e.g. Fuselage 1, Wings…"
+                    value={newGroupName}
+                    onChange={(e) => setNewGroupName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleAddGroup();
+                    }}
+                  />
+                  <button className="btn small" onClick={handleAddGroup}>
+                    + Add
+                  </button>
+                </div>
+
+                <div className="group-list">
+                  {liveryGroups.map((group) => {
+                    const isHighlighted =
+                      highlightTarget?.type === "group" && highlightTarget.id === group.id;
+                    return (
+                      <div key={group.id} className="group-card">
+                        <div className="group-card-row">
+                          <input
+                            type="text"
+                            className="group-name-input"
+                            value={group.label}
+                            onChange={(e) => handleRenameGroup(group.id, e.target.value)}
+                          />
+                          <button
+                            className={`btn small ${isHighlighted ? "highlight-active" : ""}`}
+                            disabled={group.sheet_ids.length === 0}
+                            onClick={() =>
+                              setHighlightTarget(
+                                isHighlighted
+                                  ? null
+                                  : { type: "group", id: group.id, label: group.label }
+                              )
+                            }
+                            title="Highlight all materials in this group"
+                          >
+                            {isHighlighted ? "On" : "Locate"}
+                          </button>
+                          <button
+                            className="btn small"
+                            onClick={() => handleDeleteGroup(group.id)}
+                            title="Delete group"
+                          >
+                            ×
+                          </button>
+                        </div>
+                        <div className="slot-mats">
+                          {group.sheet_ids.length === 0
+                            ? "Empty — assign materials below"
+                            : group.sheet_ids
+                                .map((id) => `#${id} ${sheetNameById.get(id) ?? ""}`)
+                                .join(", ")}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="slots-header">
+                  <h3>Assign Materials ({pkg.manifest.uv_sheets.length})</h3>
+                </div>
+                <p className="hint">
+                  Click <strong>Locate</strong> to flash a material on the aircraft, then assign it
+                  to a group.
+                </p>
+
+                <div className="assign-list">
+                  {pkg.manifest.uv_sheets.map((sheet) => {
+                    const assigned = sheetToGroup.get(sheet.sheet_id);
+                    const isHighlighted =
+                      highlightTarget?.type === "sheet" &&
+                      highlightTarget.id === sheet.sheet_id;
+                    return (
+                      <div
+                        key={sheet.sheet_id}
+                        className={`assign-row ${isHighlighted ? "is-highlighted" : ""}`}
+                      >
+                        <div className="assign-top">
+                          <div className="slot-head">
+                            <span className="slot-id">#{sheet.sheet_id}</span>
+                            <strong title={sheet.name}>{sheet.name}</strong>
+                          </div>
+                          <button
+                            className={`btn small ${isHighlighted ? "highlight-active" : ""}`}
+                            onClick={() =>
+                              setHighlightTarget(
+                                isHighlighted
+                                  ? null
+                                  : {
+                                      type: "sheet",
+                                      id: sheet.sheet_id,
+                                      label: `#${sheet.sheet_id} ${sheet.name}`,
+                                    }
+                              )
+                            }
+                          >
+                            {isHighlighted ? "On" : "Locate"}
+                          </button>
+                        </div>
+                        <select
+                          className="group-select"
+                          value={assigned?.id ?? ""}
+                          onChange={(e) =>
+                            handleAssignSheetToGroup(sheet.sheet_id, e.target.value)
+                          }
+                        >
+                          <option value="">— Unassigned —</option>
+                          {liveryGroups.map((g) => (
+                            <option key={g.id} value={g.id}>
+                              {g.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </aside>
+
+          <main className="grid-wrap">
+            <div className="preview-layout">
+              {orderedViews.hero.length > 0 && (
+                <div className="preview-hero-grid">
+                  {orderedViews.hero.map((view) =>
+                    renderPreviewCard(
+                      view,
+                      view.id === "left" || view.id === "right" ? "hero-wide" : "hero-side"
+                    )
+                  )}
+                </div>
+              )}
+
+              {orderedViews.strip.length > 0 && (
+                <div className="preview-strip-grid">
+                  {orderedViews.strip.map((view) => renderPreviewCard(view, "strip"))}
+                </div>
+              )}
+
+              {orderedViews.extra.length > 0 && (
+                <div className="preview-strip-grid">
+                  {orderedViews.extra.map((view) => renderPreviewCard(view, "strip"))}
+                </div>
+              )}
+            </div>
+          </main>
+        </div>
+      )}
+
+      {activeView && pkg && compositorRef.current && (
+        <InspectModal
+          aircraftName={currentAircraftName}
+          view={activeView}
+          viewIndex={activeViewIndex}
+          viewCount={orderedViews.all.length}
+          resolution={pkg.manifest.resolution}
+          fileBlobs={pkg.fileBlobs}
+          compositor={compositorRef.current}
+          mode={mode}
+          baseFallback={effectiveBaseFallback}
+          liveryBlend={liveryBlend}
+          hasBaseTextures={pkg.hasBaseTextures}
+          shadingModel={shadingModel}
+          highlightSheetIds={highlightSheetIds}
+          highlightLabel={appMode === "config" ? highlightTarget?.label ?? null : null}
+          liveryVersion={liveryVersion}
+          onModeChange={setMode}
+          onBaseFallbackChange={setBaseFallback}
+          // onLiveryBlendChange={setLiveryBlend}
+          onPrevView={handlePrevView}
+          onNextView={handleNextView}
+          onClose={() => setActiveView(null)}
+          previewBg={previewBg}
+          onPreviewBgChange={setPreviewBg}
+        />
+      )}
+    </div>
+  );
+}
