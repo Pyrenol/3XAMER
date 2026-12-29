@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import logoBanner from "../assets/3XAMER_BannerLogo.png";
 import uploadIcon from "../assets/upload-simple.svg";
 import downloadIcon from "../assets/download-simple.svg";
@@ -9,11 +10,15 @@ import {
   AircraftManifest,
   AppMode,
   BaseFallback,
+  buildDefaultCustomizationSelection,
+  CustomizationNodeDef,
+  getRenderSourcesForView,
   LiveryBlend,
   LiveryGroupDef,
   LoadedPackage,
   makePreviewFilename,
   RenderMode,
+  resolveActiveLayerIds,
   safeSlug,
   ShadingModel,
   triggerBlobDownload,
@@ -27,6 +32,7 @@ import {
 } from "./zipLoader";
 
 const THUMB_MAX_DIM = 640;
+const HERO_WIDE_CUSTOM_MAX_DIM = 2048;
 
 const HERO_VIEW_ORDER = ["left", "top", "right", "bottom"] as const;
 const STRIP_VIEW_ORDER = [
@@ -97,7 +103,6 @@ function autoCropCanvasAlpha(canvas: HTMLCanvasElement, padRatio = 0.06): void {
   const sw = Math.min(w - sx, bw + padX * 2);
   const sh = Math.min(h - sy, bh + padY * 2);
 
-  // Skip cropping if it already fills most of the frame
   if (sw >= w * 0.96 && sh >= h * 0.96) return;
 
   const tmp = document.createElement("canvas");
@@ -132,6 +137,7 @@ export default function App() {
   const [loadedSheets, setLoadedSheets] = useState<Record<number, string>>({});
   const [loadedGroups, setLoadedGroups] = useState<Record<string, string>>({});
   const [liveryGroups, setLiveryGroups] = useState<LiveryGroupDef[]>([]);
+  const [customSelection, setCustomSelection] = useState<Record<string, string>>({});
   const [manifestName, setManifestName] = useState("");
   const [newGroupName, setNewGroupName] = useState("");
   const [configDirty, setConfigDirty] = useState(false);
@@ -145,7 +151,7 @@ export default function App() {
   const [liveryVersion, setLiveryVersion] = useState(0);
   const [activeView, setActiveView] = useState<ViewDef | null>(null);
   const [selectedViewId, setSelectedViewId] = useState<string | null>(null);
-  
+
   const [previewBg, setPreviewBg] = useState<"dark" | "light">(() => {
     try {
       return window.localStorage.getItem("3xamer_preview_bg") === "light" ? "light" : "dark";
@@ -170,6 +176,18 @@ export default function App() {
       : "legacy_ao";
   const effectiveBaseFallback: BaseFallback = pkg?.hasBaseTextures ? baseFallback : "clay";
   const currentAircraftName = pkg ? manifestName.trim() || pkg.manifest.aircraft_name : "";
+
+  const customization = pkg?.manifest.customization;
+  const activeLayerIds = useMemo(
+    () => resolveActiveLayerIds(customization, customSelection),
+    [customization, customSelection]
+  );
+  const activeLayerIdsKey = activeLayerIds.join("|");
+
+  const activeViewSources = useMemo(() => {
+    if (!pkg || !activeView) return [];
+    return getRenderSourcesForView(pkg.manifest, activeView, activeLayerIds);
+  }, [pkg, activeView, activeLayerIds]);
 
   const orderedViews = useMemo(() => {
     if (!pkg) {
@@ -254,14 +272,12 @@ export default function App() {
     };
   }, []);
 
-  // Keep selected card synced with the view currently inspected in the modal
   useEffect(() => {
     if (activeView) {
       setSelectedViewId(activeView.id);
     }
   }, [activeView]);
 
-  // Arrow-key navigation across preview cards when modal is closed
   useEffect(() => {
     if (!pkg || activeView) return;
 
@@ -285,18 +301,18 @@ export default function App() {
       const stripIdx = strip.findIndex((v) => v.id === currentId);
 
       if (key === "ArrowDown") {
-        if (heroIdx === 0 && hero[2]) return hero[2].id; // left -> right
-        if (heroIdx === 1 && hero[3]) return hero[3].id; // top -> bottom
-        if (heroIdx === 2 && strip[0]) return strip[0].id; // right -> front
+        if (heroIdx === 0 && hero[2]) return hero[2].id;
+        if (heroIdx === 1 && hero[3]) return hero[3].id;
+        if (heroIdx === 2 && strip[0]) return strip[0].id;
         if (heroIdx === 3 && strip[strip.length - 1]) {
-          return strip[strip.length - 1].id; // bottom -> rightmost strip card
+          return strip[strip.length - 1].id;
         }
         return null;
       }
 
       if (key === "ArrowUp") {
-        if (heroIdx === 2 && hero[0]) return hero[0].id; // right -> left
-        if (heroIdx === 3 && hero[1]) return hero[1].id; // bottom -> top
+        if (heroIdx === 2 && hero[0]) return hero[0].id;
+        if (heroIdx === 3 && hero[1]) return hero[1].id;
         if (stripIdx !== -1) {
           return stripIdx >= Math.max(1, strip.length - 2)
             ? hero[3]?.id ?? hero[1]?.id ?? null
@@ -320,7 +336,6 @@ export default function App() {
       }
       if (isEditableTarget(e.target)) return;
 
-      // Let Up/Down scroll the sidebar normally when focus is inside it
       const insideSidebar = e.target instanceof Node && sidebarRef.current?.contains(e.target);
       if (insideSidebar && (e.key === "ArrowUp" || e.key === "ArrowDown")) return;
 
@@ -361,8 +376,11 @@ export default function App() {
 
     let cancelled = false;
     const { width, height } = pkg.manifest.resolution;
-    const clampedW = Math.min(width, maxTexSize);
-    const clampedH = Math.min(height, maxTexSize);
+    const hasCustom = Boolean(pkg.manifest.customization);
+    const heroCap = hasCustom ? Math.min(maxTexSize, HERO_WIDE_CUSTOM_MAX_DIM) : maxTexSize;
+    const heroScale = Math.min(1, heroCap / Math.max(width, height));
+    const heroW = Math.max(64, Math.round(width * heroScale));
+    const heroH = Math.max(64, Math.round(height * heroScale));
 
     const thumbScale = Math.min(1, THUMB_MAX_DIM / Math.max(width, height));
     const thumbW = Math.max(64, Math.round(width * thumbScale));
@@ -377,17 +395,17 @@ export default function App() {
           if (!canvas) continue;
 
           const isHeroWide = view.id === "left" || view.id === "right";
-          // Use full clamped resolution for left/right so zoomed crops stay crisp.
-          // (If 8K packages ever feel slow, swap clampedW/H for a 4096 cap.)
-          const targetW = isHeroWide ? clampedW : thumbW;
-          const targetH = isHeroWide ? clampedH : thumbH;
+          const targetW = isHeroWide ? heroW : thumbW;
+          const targetH = isHeroWide ? heroH : thumbH;
 
           if (canvas.width !== targetW || canvas.height !== targetH) {
             canvas.width = targetW;
             canvas.height = targetH;
           }
+          const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
           await comp.renderViewToCanvas(
-            view,
+            view.id,
+            sources,
             pkg.fileBlobs,
             canvas,
             mode,
@@ -413,7 +431,16 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [pkgVersion, mode, effectiveBaseFallback, shadingModel, liveryVersion, highlightSheetIds, liveryBlend]);
+  }, [
+    pkgVersion,
+    mode,
+    effectiveBaseFallback,
+    shadingModel,
+    liveryVersion,
+    highlightSheetIds,
+    liveryBlend,
+    activeLayerIdsKey,
+  ]);
 
   const handleZipFile = async (file: File) => {
     setError(null);
@@ -434,6 +461,7 @@ export default function App() {
       );
       setManifestName(validated.manifest.aircraft_name);
       setLiveryGroups(validated.manifest.livery_groups ?? []);
+      setCustomSelection(buildDefaultCustomizationSelection(validated.manifest.customization));
       setConfigDirty(false);
       setShowUnassigned((validated.manifest.livery_groups?.length ?? 0) === 0);
       setBaseFallback(validated.hasBaseTextures ? "base" : "clay");
@@ -655,8 +683,10 @@ export default function App() {
     try {
       const outW = Math.min(pkg.manifest.resolution.width, maxTexSize);
       const outH = Math.min(pkg.manifest.resolution.height, maxTexSize);
+      const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
       const blob = await comp.renderViewToBlob(
-        view,
+        view.id,
+        sources,
         pkg.fileBlobs,
         outW,
         outH,
@@ -675,6 +705,71 @@ export default function App() {
     } finally {
       setDownloadingViewId(null);
     }
+  };
+
+  const renderCustomizationNode = (
+    node: CustomizationNodeDef,
+    depth = 0
+  ): ReactNode => {
+    if (!node.options || node.options.length === 0) return null;
+    const chosenId =
+      customSelection[node.id] ?? node.default_option_id ?? node.options[0].id;
+    const chosen =
+      node.options.find((o) => o.id === chosenId) ?? node.options[0];
+    const hasShared = Boolean(
+      node.shared_layer_ids && node.shared_layer_ids.length > 0
+    );
+
+    return (
+      <div
+        key={node.id}
+        className={`cust-tree-node ${depth === 0 ? "is-root" : "is-child"}`}
+      >
+        <div className="cust-head">
+          <span className="cust-label">
+            <span className="cust-chevron" aria-hidden="true">▾</span>
+            {node.label}
+          </span>
+          {hasShared && <span className="cust-badge">+ shared</span>}
+        </div>
+
+        <div className="cust-options">
+          {node.options.map((opt) => {
+            const isActive = opt.id === chosen.id;
+            const hasSub = Boolean(opt.options && opt.options.length > 0);
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                className={`small ${isActive ? "active" : ""} ${
+                  opt.empty ? "is-empty" : ""
+                } ${hasSub ? "has-sub" : ""}`}
+                title={opt.empty ? `${opt.label} (no meshes exported)` : opt.label}
+                onClick={() =>
+                  setCustomSelection((prev) => ({
+                    ...prev,
+                    [node.id]: opt.id,
+                  }))
+                }
+              >
+                {opt.label}
+                {hasSub && <span className="cust-branch-dot" aria-hidden="true">›</span>}
+              </button>
+            );
+          })}
+        </div>
+
+        {chosen.empty && (
+          <div className="cust-empty-note">Empty variant (no meshes)</div>
+        )}
+
+        {chosen.options && chosen.options.length > 0 && (
+          <div className="cust-tree-children">
+            {renderCustomizationNode(chosen, depth + 1)}
+          </div>
+        )}
+      </div>
+    );
   };
 
   const renderPreviewCard = (view: ViewDef, variant: "hero-wide" | "hero-side" | "strip") => {
@@ -795,38 +890,20 @@ export default function App() {
                 })}
               </div>
               {pkg.hasBaseTextures && (
-                <>
-                  <div className="segmented" title="Fallback for unloaded UV slots">
-                    <button
-                      className={baseFallback === "base" ? "active" : ""}
-                      onClick={() => setBaseFallback("base")}
-                    >
-                      Base
-                    </button>
-                    <button
-                      className={baseFallback === "clay" ? "active" : ""}
-                      onClick={() => setBaseFallback("clay")}
-                    >
-                      Clay
-                    </button>
-                  </div>
-                  {/* {baseFallback === "base" && (
-                    <div className="segmented" title="How custom liveries blend over base.png">
-                      <button
-                        className={liveryBlend === "replace" ? "active" : ""}
-                        onClick={() => setLiveryBlend("replace")}
-                      >
-                        Replace
-                      </button>
-                      <button
-                        className={liveryBlend === "multiply" ? "active" : ""}
-                        onClick={() => setLiveryBlend("multiply")}
-                      >
-                        Mul Base
-                      </button>
-                    </div>
-                  )} */}
-                </>
+                <div className="segmented" title="Fallback for unloaded UV slots">
+                  <button
+                    className={baseFallback === "base" ? "active" : ""}
+                    onClick={() => setBaseFallback("base")}
+                  >
+                    Base
+                  </button>
+                  <button
+                    className={baseFallback === "clay" ? "active" : ""}
+                    onClick={() => setBaseFallback("clay")}
+                  >
+                    Clay
+                  </button>
+                </div>
               )}
               <div className="segmented" title="Preview background backdrop">
                 <button
@@ -893,8 +970,8 @@ export default function App() {
               Drop an exported 3XAMER <code>.zip</code> package anywhere
             </h2>
             <p>
-              Requires <code>manifest.json</code> (schema v1.0 / v1.1) and all 10 rendered views.
-              Raw 3D models are rejected.
+              Requires <code>manifest.json</code> (schema v1.0 / v1.1 / v2.0) and all 10 rendered
+              views. Raw 3D models are rejected.
             </p>
             <label className="btn primary">
               Browse ZIP File
@@ -927,12 +1004,32 @@ export default function App() {
                 </span>
                 <span className="pill">{liveryGroups.length} grp</span>
                 <span className="pill">Fwd: {pkg.manifest.forward_axis}</span>
+                {customization && (
+                  <span className="pill highlight">
+                    {activeLayerIds.length} active layer{activeLayerIds.length === 1 ? "" : "s"}
+                  </span>
+                )}
                 {exceedsGpuMax && (
                   <span className="pill warn">Clamped {maxTexSize}px</span>
                 )}
               </div>
               {busyText && <div className="busy-inline">{busyText}</div>}
             </div>
+
+            {customization && customization.categories.length > 0 && (
+              <div className="customization-section">
+                <div className="slots-header" style={{ marginTop: 12 }}>
+                  <h3>Customization</h3>
+                </div>
+                <div className="cust-tree-box">
+                  <div className="cust-tree-list">
+                    {customization.categories.map((cat) =>
+                      renderCustomizationNode(cat, 0)
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {appMode === "preview" ? (
               <>
@@ -1312,6 +1409,7 @@ export default function App() {
         <InspectModal
           aircraftName={currentAircraftName}
           view={activeView}
+          sources={activeViewSources}
           viewIndex={activeViewIndex}
           viewCount={orderedViews.all.length}
           resolution={pkg.manifest.resolution}
@@ -1327,7 +1425,6 @@ export default function App() {
           liveryVersion={liveryVersion}
           onModeChange={setMode}
           onBaseFallbackChange={setBaseFallback}
-          // onLiveryBlendChange={setLiveryBlend}
           onPrevView={handlePrevView}
           onNextView={handleNextView}
           onClose={() => setActiveView(null)}

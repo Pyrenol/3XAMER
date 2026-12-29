@@ -5,6 +5,7 @@ import {
   LiveryBlend,
   makePreviewFilename,
   RenderMode,
+  RenderSource,
   ShadingModel,
   triggerBlobDownload,
   ViewDef,
@@ -14,6 +15,7 @@ import {
 interface Props {
   aircraftName: string;
   view: ViewDef;
+  sources: RenderSource[];
   viewIndex: number;
   viewCount: number;
   resolution: { width: number; height: number };
@@ -112,6 +114,7 @@ function measureCanvasBounds(canvas: HTMLCanvasElement, padRatio = 0.04): Conten
 export default function InspectModal({
   aircraftName,
   view,
+  sources,
   viewIndex,
   viewCount,
   resolution,
@@ -190,7 +193,8 @@ export default function InspectModal({
 
     compositor
       .renderViewToCanvas(
-        view,
+        view.id,
+        sources,
         fileBlobs,
         canvas,
         mode,
@@ -219,7 +223,8 @@ export default function InspectModal({
       cancelled = true;
     };
   }, [
-    view,
+    view.id,
+    sources,
     fileBlobs,
     compositor,
     mode,
@@ -230,6 +235,7 @@ export default function InspectModal({
     liveryVersion,
     resolution.width,
     resolution.height,
+    fitToStage,
   ]);
 
   useEffect(() => {

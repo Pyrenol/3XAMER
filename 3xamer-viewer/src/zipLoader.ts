@@ -7,7 +7,7 @@ import {
   LoadedPackage,
 } from "./types";
 
-const SUPPORTED_SCHEMAS = new Set(["1.0", "1.1"]);
+const SUPPORTED_SCHEMAS = new Set(["1.0", "1.1", "2.0"]);
 const FORBIDDEN_3D_EXTS = [".blend", ".obj", ".fbx", ".glb", ".gltf", ".dae", ".stl"];
 
 async function sha256Hex(blob: Blob): Promise<string> {
@@ -111,11 +111,13 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
 
   if (typeof raw.schema_version !== "string" || !SUPPORTED_SCHEMAS.has(raw.schema_version)) {
     throw new Error(
-      `Unsupported manifest schema_version "${String(raw.schema_version)}". Expected "1.0" or "1.1".`
+      `Unsupported manifest schema_version "${String(raw.schema_version)}". Expected "1.0", "1.1", or "2.0".`
     );
   }
 
-  const isV11 = raw.schema_version === "1.1";
+  const isV11Plus = raw.schema_version === "1.1" || raw.schema_version === "2.0";
+  const isUnlit = raw.shading_model === "unlit";
+  const hasCustomizationObj = raw.customization !== undefined;
 
   if (typeof raw.aircraft_name !== "string" || !raw.aircraft_name.trim()) {
     throw new Error("manifest.json is missing a valid aircraft_name.");
@@ -160,6 +162,7 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
   const presentViewIds = new Set<string>();
   const requiredPaths = new Set<string>();
   let allHaveBase = true;
+  let allHaveDepth = true;
 
   for (const v of raw.views) {
     if (
@@ -171,12 +174,14 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
     ) {
       throw new Error("manifest.json contains a malformed entry in views.");
     }
-    const isUnlit = raw.shading_model === "unlit";
     if (!isUnlit && typeof v.shading !== "string") {
       throw new Error(`manifest.json view "${v.id}" is missing its "shading" image path.`);
     }
-    if ((isV11 || isUnlit) && typeof v.base !== "string") {
+    if ((isV11Plus || isUnlit) && typeof v.base !== "string") {
       throw new Error(`manifest.json view "${v.id}" is missing its "base" image path.`);
+    }
+    if (raw.schema_version === "2.0" && hasCustomizationObj && typeof v.depth !== "string") {
+      throw new Error(`manifest.json view "${v.id}" is missing its "depth" image path.`);
     }
     presentViewIds.add(v.id);
     requiredPaths.add(v.uv_hi);
@@ -189,6 +194,11 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
     } else {
       allHaveBase = false;
     }
+    if (typeof v.depth === "string") {
+      requiredPaths.add(v.depth);
+    } else {
+      allHaveDepth = false;
+    }
   }
 
   const missingViews = EXPECTED_VIEW_IDS.filter((id) => !presentViewIds.has(id));
@@ -196,6 +206,63 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
     throw new Error(
       `Incompatible ZIP: missing expected view(s): ${missingViews.join(", ")}.`
     );
+  }
+
+  // Validate customization layers & collect all layer image paths
+  if (hasCustomizationObj) {
+    if (
+      !isObject(raw.customization) ||
+      !isObject(raw.customization.layers) ||
+      !Array.isArray(raw.customization.categories)
+    ) {
+      throw new Error("manifest.json contains a malformed customization section.");
+    }
+
+    for (const [layerKey, layerVal] of Object.entries(raw.customization.layers)) {
+      if (!isObject(layerVal) || !isObject(layerVal.views)) {
+        throw new Error(`Customization layer "${layerKey}" is malformed in manifest.json.`);
+      }
+      for (const expectedId of EXPECTED_VIEW_IDS) {
+        const lv = layerVal.views[expectedId];
+        if (!isObject(lv) || typeof lv.uv_hi !== "string" || typeof lv.uv_lo !== "string") {
+          throw new Error(
+            `Customization layer "${layerKey}" is missing view "${expectedId}" UV maps.`
+          );
+        }
+        if (!isUnlit && typeof lv.shading !== "string") {
+          throw new Error(
+            `Customization layer "${layerKey}" view "${expectedId}" is missing its "shading" image path.`
+          );
+        }
+        if (typeof lv.base !== "string") {
+          throw new Error(
+            `Customization layer "${layerKey}" view "${expectedId}" is missing its "base" image path.`
+          );
+        }
+        if (typeof lv.depth !== "string") {
+          throw new Error(
+            `Customization layer "${layerKey}" view "${expectedId}" is missing its "depth" image path.`
+          );
+        }
+      }
+
+      for (const lv of Object.values(layerVal.views)) {
+        if (!isObject(lv)) continue;
+        if (typeof lv.uv_hi === "string") requiredPaths.add(lv.uv_hi);
+        if (typeof lv.uv_lo === "string") requiredPaths.add(lv.uv_lo);
+        if (typeof lv.shading === "string") requiredPaths.add(lv.shading);
+        if (typeof lv.base === "string") {
+          requiredPaths.add(lv.base);
+        } else {
+          allHaveBase = false;
+        }
+        if (typeof lv.depth === "string") {
+          requiredPaths.add(lv.depth);
+        } else {
+          allHaveDepth = false;
+        }
+      }
+    }
   }
 
   const missingFiles: string[] = [];
@@ -249,6 +316,7 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
     fileBlobs,
     checksumStatus,
     hasBaseTextures: allHaveBase,
+    hasDepthTextures: allHaveDepth,
   };
 }
 

@@ -1,10 +1,10 @@
 bl_info = {
     "name": "3XAMER Exporter",
     "author": "Saltaire",
-    "version": (1, 5, 0),
+    "version": (2, 0, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > 3XAMER",
-    "description": "One-click export of all currently visible meshes to 10 ST-map + unlit base views",
+    "description": "Export aircraft meshes to ST-map views with __Group auto-grouping and customization layers",
     "category": "Import-Export",
 }
 
@@ -28,29 +28,91 @@ if "exporter" in locals():
 else:
     from . import exporter
 
-_sheet_cache = {"key": None, "sheets": [], "warnings": []}
+_preview_cache = {"key": None, "data": None}
 
 
-def _get_cached_sheet_info(context, group_by: str):
-    visible = exporter.get_visible_meshes(context)
-    key = (
-        context.view_layer.name,
-        group_by,
-        tuple(
-            (
-                o.name,
-                len(o.data.polygons),
-                tuple(s.material.name if s.material else "" for s in o.material_slots),
-            )
-            for o in visible
-        ),
+def _layer_coll_signature(layer_coll):
+    return (
+        layer_coll.collection.name,
+        layer_coll.exclude,
+        layer_coll.hide_viewport,
+        layer_coll.collection.hide_viewport,
+        tuple(_layer_coll_signature(c) for c in layer_coll.children),
     )
-    if _sheet_cache["key"] != key:
-        sheets, warnings = exporter.detect_uv_sheets(context, group_by=group_by, meshes=visible)
-        _sheet_cache["key"] = key
-        _sheet_cache["sheets"] = sheets
-        _sheet_cache["warnings"] = warnings
-    return _sheet_cache["sheets"], _sheet_cache["warnings"], len(visible)
+
+
+def _get_cached_preview_info(context, props):
+    vl = context.view_layer
+    cust_coll = exporter.resolve_customization_collection(props.customization_collection)
+    cust_coll_name = cust_coll.name if cust_coll is not None else ""
+
+    mesh_sig = tuple(
+        (
+            o.name,
+            o.hide_viewport,
+            exporter._safe_hide_get(o, vl),
+            o.visible_get(view_layer=vl),
+            len(o.data.polygons),
+            tuple(s.material.name if s.material else "" for s in o.material_slots),
+        )
+        for o in vl.objects
+        if o.type == "MESH"
+    )
+    tree_sig = _layer_coll_signature(vl.layer_collection) if props.has_customization else ()
+
+    key = (
+        vl.name,
+        props.sheet_grouping,
+        props.auto_group_from_names,
+        props.has_customization,
+        cust_coll_name,
+        props.respect_variant_visibility,
+        mesh_sig,
+        tree_sig,
+    )
+
+    if _preview_cache["key"] != key:
+        warnings = []
+        cust_plan = None
+        if props.has_customization:
+            cust_plan = exporter.scan_customization_plan(
+                context,
+                customization_collection=props.customization_collection,
+                respect_variant_visibility=props.respect_variant_visibility,
+            )
+            warnings.extend(cust_plan["warnings"])
+            base_meshes = cust_plan["base_meshes"]
+            all_meshes = cust_plan["all_meshes"]
+        else:
+            base_meshes = exporter.get_visible_meshes(context)
+            all_meshes = base_meshes
+
+        sheets, sheet_warnings = exporter.detect_uv_sheets(
+            context, group_by=props.sheet_grouping, meshes=all_meshes
+        )
+        warnings.extend(sheet_warnings)
+
+        groups = []
+        if props.auto_group_from_names and sheets:
+            groups, group_warnings = exporter.detect_livery_groups(
+                sheets, all_meshes, group_by=props.sheet_grouping
+            )
+            warnings.extend(group_warnings)
+
+        assigned_ids = {sid for g in groups for sid in g["sheet_ids"]}
+        unassigned_count = sum(1 for s in sheets if s["sheet_id"] not in assigned_ids)
+
+        _preview_cache["key"] = key
+        _preview_cache["data"] = {
+            "base_count": len(base_meshes),
+            "sheets": sheets,
+            "groups": groups,
+            "unassigned_count": unassigned_count,
+            "cust_plan": cust_plan,
+            "warnings": warnings,
+        }
+
+    return _preview_cache["data"]
 
 
 class XAMER_Props(bpy.types.PropertyGroup):
@@ -69,10 +131,30 @@ class XAMER_Props(bpy.types.PropertyGroup):
         name="Group Sheets By",
         description="How to split UV sheet IDs for the web Config Editor",
         items=[
-            ("MESH", "Mesh Object (Recommended)", "Each visible mesh object gets its own UV sheet ID"),
+            ("MESH", "Mesh Object (Recommended)", "Each eligible mesh object gets its own UV sheet ID"),
             ("MATERIAL", "Material", "Each unique material gets its own UV sheet ID"),
         ],
         default="MESH",
+    )
+    auto_group_from_names: BoolProperty(
+        name="Auto-Group from __Name",
+        description="Automatically populate livery_groups from {mesh}__{group} object names (untagged stay unassigned)",
+        default=True,
+    )
+    has_customization: BoolProperty(
+        name="Has Customization",
+        description="Export customization sub-collections as depth-composited layers (schema v2.0)",
+        default=False,
+    )
+    customization_collection: PointerProperty(
+        name="Root Collection",
+        type=bpy.types.Collection,
+        description="Collection containing categories (e.g. Wingroot, Nose, Engine). Leave empty to auto-detect 'Customization'",
+    )
+    respect_variant_visibility: BoolProperty(
+        name="Skip Hidden Objects in Variants",
+        description="Skip meshes whose own eye icon is OFF inside variants (collection eye icons are ignored so hidden variants export)",
+        default=True,
     )
     resolution: EnumProperty(
         name="Resolution",
@@ -125,12 +207,12 @@ class XAMER_Props(bpy.types.PropertyGroup):
 class XAMER_OT_export(bpy.types.Operator):
     bl_idname = "xamer.export_package"
     bl_label = "Export 3XAMER ZIP"
-    bl_description = "Exports all mesh objects currently visible in the viewport (eye icon ON)"
+    bl_description = "Exports base aircraft meshes (and optional customization layers) to a 3XAMER ZIP package"
 
     def execute(self, context):
         props = context.scene.xamer_exporter_props
         try:
-            zip_path, sheet_count, view_count, warnings = exporter.export_aircraft_package(
+            zip_path, sheet_count, view_count, layer_count, warnings = exporter.export_aircraft_package(
                 context=context,
                 aircraft_name=props.aircraft_name,
                 output_zip=props.output_zip,
@@ -142,13 +224,20 @@ class XAMER_OT_export(bpy.types.Operator):
                 use_gpu=props.use_gpu,
                 sheet_grouping=props.sheet_grouping,
                 include_shading_pass=props.include_shading_pass,
+                auto_group_from_names=props.auto_group_from_names,
+                has_customization=props.has_customization,
+                customization_collection=props.customization_collection,
+                respect_variant_visibility=props.respect_variant_visibility,
             )
         except Exception as exc:
             traceback.print_exc()
             self.report({"ERROR"}, f"Export failed: {exc}")
             return {"CANCELLED"}
 
-        summary = f"Exported {view_count} views ({sheet_count} UV sheet(s)) to {zip_path}"
+        if layer_count > 0:
+            summary = f"Exported {view_count} views + {layer_count} layer(s) ({sheet_count} UV sheets) to {zip_path}"
+        else:
+            summary = f"Exported {view_count} views ({sheet_count} UV sheet(s)) to {zip_path}"
         if warnings:
             summary += f" | {len(warnings)} warning(s) - check System Console"
             for w in warnings:
@@ -175,6 +264,7 @@ class XAMER_PT_panel(bpy.types.Panel):
         layout.separator()
         col = layout.column(align=True)
         col.prop(props, "sheet_grouping")
+        col.prop(props, "auto_group_from_names")
         col.prop(props, "resolution")
         if props.resolution == "8192":
             warn_box = layout.box()
@@ -187,19 +277,66 @@ class XAMER_PT_panel(bpy.types.Panel):
         col.prop(props, "wrap_uvs")
         col.prop(props, "use_gpu")
 
+        # Customization section
+        layout.separator()
+        cust_box = layout.box()
+        cust_box.prop(props, "has_customization", icon="OUTLINER_COLLECTION")
+        if props.has_customization:
+            cust_box.prop(props, "customization_collection")
+            cust_box.prop(props, "respect_variant_visibility")
+            resolved = exporter.resolve_customization_collection(props.customization_collection)
+            if props.customization_collection is None and resolved is not None:
+                cust_box.label(text=f"Auto-detected: {resolved.name}", icon="INFO")
+            elif resolved is None:
+                cust_box.label(text="Select a Customization collection", icon="ERROR")
+
+        # Live export preview summary
+        info = _get_cached_preview_info(context, props)
+        sheets = info["sheets"]
+        groups = info["groups"]
+        warnings = info["warnings"]
+        cust_plan = info["cust_plan"]
+
         box = layout.box()
-        sheets, warnings, visible_count = _get_cached_sheet_info(context, props.sheet_grouping)
         label_kind = "Mesh" if props.sheet_grouping == "MESH" else "Material"
         icon_kind = "MESH_DATA" if props.sheet_grouping == "MESH" else "MATERIAL"
-        box.label(text=f"Visible Meshes: {visible_count}", icon="HIDE_OFF")
+        box.label(text=f"Base Meshes: {info['base_count']}", icon="HIDE_OFF")
         box.label(text=f"UV Sheets ({label_kind}): {len(sheets)}", icon="UV")
-        for sheet in sheets[:8]:
+
+        if props.auto_group_from_names:
             box.label(
-                text=f"  #{sheet['sheet_id']} {sheet['name']}",
-                icon=icon_kind,
+                text=f"Auto Groups: {len(groups)} | Unassigned: {info['unassigned_count']}",
+                icon="GROUP",
             )
-        if len(sheets) > 8:
-            box.label(text=f"  ...and {len(sheets) - 8} more")
+            for g in groups[:6]:
+                box.label(text=f"  {g['label']} ({len(g['sheet_ids'])})", icon="OUTLINER_DATA_MESH")
+            if len(groups) > 6:
+                box.label(text=f"  ...and {len(groups) - 6} more group(s)")
+        else:
+            for sheet in sheets[:6]:
+                box.label(text=f"  #{sheet['sheet_id']} {sheet['name']}", icon=icon_kind)
+            if len(sheets) > 6:
+                box.label(text=f"  ...and {len(sheets) - 6} more")
+
+        if props.has_customization and cust_plan is not None and cust_plan["found"]:
+            box.separator()
+            box.label(
+                text=f"Customization: {len(cust_plan['categories'])} cat | {len(cust_plan['layers'])} layers",
+                icon="OUTLINER",
+            )
+            for cat in cust_plan["categories"]:
+                opt_labels = []
+                for opt in cat.get("options", []):
+                    if opt.get("options"):
+                        sub = "/".join(o["label"] for o in opt["options"])
+                        shared_tag = "+Shared" if opt.get("shared_layer_ids") else ""
+                        opt_labels.append(f"{opt['label']}[{sub}{shared_tag}]")
+                    elif opt.get("empty"):
+                        opt_labels.append(f"{opt['label']}(empty)")
+                    else:
+                        opt_labels.append(opt["label"])
+                box.label(text=f"  {cat['label']}: {', '.join(opt_labels)}")
+
         if warnings:
             box.label(text=f"{len(warnings)} warning(s) (see console)", icon="ERROR")
 
@@ -223,9 +360,8 @@ def register():
 
 
 def unregister():
-    _sheet_cache["key"] = None
-    _sheet_cache["sheets"] = []
-    _sheet_cache["warnings"] = []
+    _preview_cache["key"] = None
+    _preview_cache["data"] = None
     if hasattr(bpy.types.Scene, "xamer_exporter_props"):
         del bpy.types.Scene.xamer_exporter_props
     for cls in reversed(classes):

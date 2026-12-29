@@ -20,6 +20,49 @@ export interface ViewDef {
   uv_lo: string;
   shading?: string;
   base?: string;
+  depth?: string;
+}
+
+export interface CustomizationLayerViewDef {
+  uv_hi: string;
+  uv_lo: string;
+  shading?: string;
+  base?: string;
+  depth?: string;
+}
+
+export interface CustomizationLayerDef {
+  id: string;
+  label: string;
+  path: string;
+  mesh_count: number;
+  views: Record<string, CustomizationLayerViewDef>;
+}
+
+export interface CustomizationNodeDef {
+  id: string;
+  label: string;
+  shared_layer_ids?: string[];
+  layer_ids?: string[];
+  default_option_id?: string | null;
+  options?: CustomizationNodeDef[];
+  empty?: boolean;
+}
+
+export interface CustomizationDef {
+  root_collection: string;
+  depth_encoding: string;
+  layers: Record<string, CustomizationLayerDef>;
+  categories: CustomizationNodeDef[];
+}
+
+export interface RenderSource {
+  key: string;
+  uv_hi: string;
+  uv_lo: string;
+  shading?: string;
+  base?: string;
+  depth?: string;
 }
 
 export type ShadingModel = "unlit" | "direct_lambert" | "legacy_ao";
@@ -36,6 +79,7 @@ export interface AircraftManifest {
   uv_mode: "repeat" | "clamp";
   uv_sheets: UvSheetDef[];
   livery_groups?: LiveryGroupDef[];
+  customization?: CustomizationDef;
   views: ViewDef[];
   files?: Record<string, string>;
 }
@@ -56,6 +100,7 @@ export interface LoadedPackage {
   fileBlobs: Map<string, Blob>;
   checksumStatus: ChecksumStatus;
   hasBaseTextures: boolean;
+  hasDepthTextures: boolean;
 }
 
 export const EXPECTED_VIEW_IDS = [
@@ -97,6 +142,103 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
   a.click();
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function buildDefaultCustomizationSelection(
+  customization?: CustomizationDef
+): Record<string, string> {
+  const selection: Record<string, string> = {};
+  if (!customization) return selection;
+
+  const walk = (node: CustomizationNodeDef) => {
+    if (node.options && node.options.length > 0) {
+      const preferred =
+        node.default_option_id &&
+        node.options.some((o) => o.id === node.default_option_id)
+          ? node.default_option_id
+          : node.options[0].id;
+      selection[node.id] = preferred;
+      for (const child of node.options) {
+        walk(child);
+      }
+    }
+  };
+
+  for (const cat of customization.categories) {
+    walk(cat);
+  }
+  return selection;
+}
+
+export function resolveActiveLayerIds(
+  customization: CustomizationDef | undefined,
+  selection: Record<string, string>
+): string[] {
+  if (!customization) return [];
+  const active: string[] = [];
+  const seen = new Set<string>();
+
+  const pushLayer = (id: string) => {
+    if (!seen.has(id) && id in customization.layers) {
+      seen.add(id);
+      active.push(id);
+    }
+  };
+
+  const walk = (node: CustomizationNodeDef) => {
+    if (node.shared_layer_ids) {
+      for (const lid of node.shared_layer_ids) pushLayer(lid);
+    }
+    if (node.options && node.options.length > 0) {
+      const chosenId = selection[node.id] ?? node.default_option_id ?? node.options[0].id;
+      const chosen =
+        node.options.find((o) => o.id === chosenId) ?? node.options[0];
+      walk(chosen);
+      return;
+    }
+    if (node.layer_ids) {
+      for (const lid of node.layer_ids) pushLayer(lid);
+    }
+  };
+
+  for (const cat of customization.categories) {
+    walk(cat);
+  }
+  return active;
+}
+
+export function getRenderSourcesForView(
+  manifest: AircraftManifest,
+  view: ViewDef,
+  activeLayerIds: string[]
+): RenderSource[] {
+  const sources: RenderSource[] = [
+    {
+      key: "base",
+      uv_hi: view.uv_hi,
+      uv_lo: view.uv_lo,
+      shading: view.shading,
+      base: view.base,
+      depth: view.depth,
+    },
+  ];
+  const cust = manifest.customization;
+  if (!cust || activeLayerIds.length === 0) return sources;
+
+  for (const layerId of activeLayerIds) {
+    const layer = cust.layers[layerId];
+    const lv = layer?.views[view.id];
+    if (!lv) continue;
+    sources.push({
+      key: layerId,
+      uv_hi: lv.uv_hi,
+      uv_lo: lv.uv_lo,
+      shading: lv.shading,
+      base: lv.base,
+      depth: lv.depth,
+    });
+  }
+  return sources;
 }
 
 export const MODE_OPTIONS: { id: RenderMode; label: string }[] = [

@@ -14,8 +14,9 @@ from mathutils import Matrix, Vector
 
 from .png_writer import save_rgba8_png
 
-SCHEMA_VERSION = "1.1"
-GENERATOR_ID = "3xamer_exporter/1.5.0"
+SCHEMA_VERSION_STANDARD = "1.1"
+SCHEMA_VERSION_CUSTOM = "2.0"
+GENERATOR_ID = "3xamer_exporter/2.0.0"
 
 AXIS_VECTORS = {
     "-Y": Vector((0.0, -1.0, 0.0)),
@@ -28,6 +29,22 @@ AXIS_VECTORS = {
 def _safe_slug(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("_")
     return cleaned or "aircraft"
+
+
+def _slug_segment(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", text.strip().lower()).strip("_")
+    return cleaned or "item"
+
+
+def _unique_id(raw_id: str, used_ids: set) -> str:
+    base = raw_id or "item"
+    candidate = base
+    suffix = 2
+    while candidate in used_ids:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used_ids.add(candidate)
+    return candidate
 
 
 def _sha256_file(path: str) -> str:
@@ -43,6 +60,97 @@ def _ensure_nodes(mat):
         mat.use_nodes = True
 
 
+def _is_shared_collection_name(name: str) -> bool:
+    """Match 'Shared', 'CFM56_Shared', 'Shared Assets', etc., without matching 'Unshared'."""
+    return bool(re.search(r"(^|[\s_-])shared($|[\s_-])", name.strip(), re.IGNORECASE))
+
+
+def parse_livery_group_name(obj_name: str):
+    """Extract group suffix from '{mesh name}__{group name}', or return None if unassigned."""
+    if "__" not in obj_name:
+        return None
+    base, group = obj_name.rsplit("__", 1)
+    group = group.strip()
+    if not base.strip() or not group:
+        return None
+    return group
+
+
+def _safe_hide_get(obj, view_layer) -> bool:
+    try:
+        return bool(obj.hide_get(view_layer=view_layer))
+    except RuntimeError:
+        return False
+
+
+def _is_mesh_eligible(obj, context, respect_variant_visibility: bool) -> bool:
+    if obj.type != "MESH":
+        return False
+    if not respect_variant_visibility:
+        return True
+    # Check the object's own eye/monitor icons, ignoring parent collection eye icons
+    if obj.hide_viewport:
+        return False
+    if _safe_hide_get(obj, context.view_layer):
+        return False
+    return True
+
+
+def _is_collection_visible(lc) -> bool:
+    return not lc.exclude and not lc.hide_viewport and not lc.collection.hide_viewport
+
+
+def _find_layer_collection(layer_coll, target_coll):
+    if layer_coll.collection == target_coll:
+        return layer_coll
+    for child in layer_coll.children:
+        found = _find_layer_collection(child, target_coll)
+        if found is not None:
+            return found
+    return None
+
+
+def _collect_direct_meshes(layer_coll, context, respect_variant_visibility: bool):
+    return sorted(
+        (
+            obj
+            for obj in layer_coll.collection.objects
+            if _is_mesh_eligible(obj, context, respect_variant_visibility)
+        ),
+        key=lambda o: o.name,
+    )
+
+
+def _collect_subtree_meshes(layer_coll, context, respect_variant_visibility: bool):
+    found = {}
+
+    def walk(lc):
+        if lc.exclude:
+            return
+        for obj in lc.collection.objects:
+            if _is_mesh_eligible(obj, context, respect_variant_visibility):
+                found[obj.name] = obj
+        for child_lc in lc.children:
+            walk(child_lc)
+
+    walk(layer_coll)
+    return [found[k] for k in sorted(found.keys())]
+
+
+def _collect_all_subtree_objs(layer_coll):
+    """Collect every object inside layer_coll and descendants (including hidden ones)."""
+    found = set()
+
+    def walk(lc):
+        for obj in lc.collection.objects:
+            found.add(obj)
+        for child_lc in lc.children:
+            walk(child_lc)
+
+    walk(layer_coll)
+    return found
+
+
 def get_visible_meshes(context):
     """Return every mesh currently visible in the 3D Viewport."""
     return [
@@ -52,21 +160,255 @@ def get_visible_meshes(context):
     ]
 
 
+def resolve_customization_collection(customization_collection=None):
+    """Return the selected customization collection, or auto-detect one named 'Customization'."""
+    if customization_collection is not None:
+        return customization_collection
+    return bpy.data.collections.get("Customization")
+
+
+def _build_option_node(
+    lc,
+    path_parts,
+    context,
+    respect_variant_visibility: bool,
+    layers: dict,
+    used_node_ids: set,
+    used_layer_ids: set,
+    warnings: list,
+    is_category: bool = False,
+    inherited_shared_meshes=None,
+):
+    label = lc.collection.name
+    node_path = path_parts + [label]
+    raw_node_id = "__".join(_slug_segment(p) for p in node_path)
+    node_id = _unique_id(raw_node_id, used_node_ids)
+
+    direct_meshes = _collect_direct_meshes(lc, context, respect_variant_visibility)
+    active_children = [c for c in lc.children if not c.exclude]
+    shared_children = [c for c in active_children if _is_shared_collection_name(c.collection.name)]
+    variant_children = [c for c in active_children if not _is_shared_collection_name(c.collection.name)]
+
+    # Categories always branch into options if they have >=1 variant child.
+    # Nested options branch if they have >=2 variant children (e.g. CFM56 -> CFM56A / CFM56B).
+    is_branch = (len(variant_children) >= 1) if is_category else (len(variant_children) >= 2)
+
+    def register_layer(suffix, layer_label, layer_path, meshes_list):
+        if not meshes_list:
+            return None
+        unique_objs = sorted({o.name: o for o in meshes_list}.values(), key=lambda o: o.name)
+        raw_layer_id = node_id if not suffix else f"{node_id}__{_slug_segment(suffix)}"
+        layer_id = _unique_id(raw_layer_id, used_layer_ids)
+        layers[layer_id] = {
+            "id": layer_id,
+            "label": layer_label,
+            "path": "/".join(layer_path),
+            "meshes": unique_objs,
+        }
+        return layer_id
+
+    inherited_map = {o.name: o for o in (inherited_shared_meshes or [])}
+
+    if not is_branch:
+        merged_map = dict(inherited_map)
+        for obj in _collect_subtree_meshes(lc, context, respect_variant_visibility):
+            merged_map[obj.name] = obj
+        meshes = [merged_map[k] for k in sorted(merged_map.keys())]
+        if not meshes:
+            warnings.append(
+                f"Customization option '{'/'.join(node_path)}' has no eligible meshes (kept as empty option)."
+            )
+            return {
+                "id": node_id,
+                "label": label,
+                "layer_ids": [],
+                "shared_layer_ids": [],
+                "empty": True,
+            }, lc
+        lid = register_layer("", label, node_path, meshes)
+        return {
+            "id": node_id,
+            "label": label,
+            "layer_ids": [lid] if lid else [],
+            "shared_layer_ids": [],
+        }, lc
+
+    # Merge any direct meshes and Shared sub-collections into the inherited pool
+    # so every child variant bakes with them (proper self-shadowing, fewer layers).
+    branch_shared_map = dict(inherited_map)
+    for obj in direct_meshes:
+        branch_shared_map[obj.name] = obj
+    for sc in shared_children:
+        for obj in _collect_subtree_meshes(sc, context, respect_variant_visibility):
+            branch_shared_map[obj.name] = obj
+    branch_shared_meshes = [branch_shared_map[k] for k in sorted(branch_shared_map.keys())]
+
+    options = []
+    visible_option_ids = []
+    for child_lc in variant_children:
+        child_node, _ = _build_option_node(
+            lc=child_lc,
+            path_parts=node_path,
+            context=context,
+            respect_variant_visibility=respect_variant_visibility,
+            layers=layers,
+            used_node_ids=used_node_ids,
+            used_layer_ids=used_layer_ids,
+            warnings=warnings,
+            is_category=False,
+            inherited_shared_meshes=branch_shared_meshes,
+        )
+        options.append(child_node)
+        if _is_collection_visible(child_lc):
+            visible_option_ids.append(child_node["id"])
+
+    default_option_id = visible_option_ids[0] if visible_option_ids else (options[0]["id"] if options else None)
+    if len(visible_option_ids) > 1:
+        warnings.append(
+            f"Multiple options are visible under '{'/'.join(node_path)}'; "
+            f"defaulting to '{default_option_id}'."
+        )
+
+    return {
+        "id": node_id,
+        "label": label,
+        "shared_layer_ids": [],
+        "layer_ids": [],
+        "default_option_id": default_option_id,
+        "options": options,
+    }, lc
+
+
+def scan_customization_plan(
+    context,
+    customization_collection=None,
+    respect_variant_visibility: bool = True,
+):
+    """Analyze the Blender hierarchy into base_meshes + customization categories & layers."""
+    warnings = []
+    root_coll = resolve_customization_collection(customization_collection)
+    if root_coll is None:
+        return {
+            "found": False,
+            "root_name": "",
+            "categories": [],
+            "layers": {},
+            "base_meshes": get_visible_meshes(context),
+            "all_meshes": get_visible_meshes(context),
+            "root_direct_meshes": [],
+            "warnings": ["No customization collection selected and no 'Customization' collection found."],
+        }
+
+    root_lc = _find_layer_collection(context.view_layer.layer_collection, root_coll)
+    if root_lc is None:
+        return {
+            "found": False,
+            "root_name": root_coll.name,
+            "categories": [],
+            "layers": {},
+            "base_meshes": get_visible_meshes(context),
+            "all_meshes": get_visible_meshes(context),
+            "root_direct_meshes": [],
+            "warnings": [
+                f"Collection '{root_coll.name}' is not linked in active View Layer '{context.view_layer.name}'."
+            ],
+        }
+
+    owned_by_categories = set()
+    owned_by_root_shared = set()
+    root_shared_eligible = []
+
+    categories = []
+    layers = {}
+    used_node_ids = set()
+    used_layer_ids = set()
+
+    for child_lc in root_lc.children:
+        if child_lc.exclude:
+            continue
+        if _is_shared_collection_name(child_lc.collection.name):
+            owned_by_root_shared.update(_collect_all_subtree_objs(child_lc))
+            root_shared_eligible.extend(
+                _collect_subtree_meshes(child_lc, context, respect_variant_visibility)
+            )
+            continue
+
+        owned_by_categories.update(_collect_all_subtree_objs(child_lc))
+        cat_node, _ = _build_option_node(
+            lc=child_lc,
+            path_parts=[],
+            context=context,
+            respect_variant_visibility=respect_variant_visibility,
+            layers=layers,
+            used_node_ids=used_node_ids,
+            used_layer_ids=used_layer_ids,
+            warnings=warnings,
+            is_category=True,
+        )
+        # If a top-level category had no child collections (just meshes), wrap it as a single option
+        if "options" not in cat_node:
+            warnings.append(
+                f"Category '{cat_node['label']}' has no sub-collections; treating its meshes as a single option."
+            )
+            cat_node = {
+                "id": cat_node["id"],
+                "label": cat_node["label"],
+                "shared_layer_ids": [],
+                "default_option_id": cat_node["id"],
+                "options": [cat_node],
+            }
+        else:
+            cat_node.pop("layer_ids", None)
+        categories.append(cat_node)
+
+    # Direct meshes inside the Customization root collection stay in the always-on base model
+    root_direct_meshes = _collect_direct_meshes(root_lc, context, respect_variant_visibility)
+
+    base_map = {}
+    for obj in get_visible_meshes(context):
+        if obj not in owned_by_categories and obj not in owned_by_root_shared:
+            base_map[obj.name] = obj
+    for obj in root_direct_meshes:
+        if obj not in owned_by_categories:
+            base_map[obj.name] = obj
+    for obj in root_shared_eligible:
+        if obj not in owned_by_categories:
+            base_map[obj.name] = obj
+    base_meshes = [base_map[k] for k in sorted(base_map.keys())]
+
+    all_map = dict(base_map)
+    for layer_info in layers.values():
+        for obj in layer_info["meshes"]:
+            all_map[obj.name] = obj
+    all_meshes = [all_map[k] for k in sorted(all_map.keys())]
+
+    return {
+        "found": True,
+        "root_name": root_coll.name,
+        "categories": categories,
+        "layers": layers,
+        "base_meshes": base_meshes,
+        "all_meshes": all_meshes,
+        "root_direct_meshes": root_direct_meshes,
+        "warnings": warnings,
+    }
+
+
 def detect_uv_sheets(context, group_by: str = "MESH", meshes=None):
     """Discover UV sheets grouped either by mesh object name or unique material name."""
     warnings = []
     if meshes is None:
         meshes = get_visible_meshes(context)
     if not meshes:
-        return [], ["No visible mesh objects found in the viewport."]
+        return [], ["No eligible mesh objects found."]
 
     if group_by == "MESH":
-        sorted_meshes = sorted(meshes, key=lambda o: o.name)
+        sorted_meshes = sorted({o.name: o for o in meshes}.values(), key=lambda o: o.name)
         for obj in sorted_meshes:
             if len(obj.data.uv_layers) == 0:
                 warnings.append(f"Mesh '{obj.name}' has no UV map (it will bake at UV 0,0).")
         if len(sorted_meshes) > 255:
-            warnings.append("More than 255 visible meshes detected; only the first 255 fit in sheet_id.")
+            warnings.append("More than 255 meshes detected; only the first 255 fit in sheet_id.")
             sorted_meshes = sorted_meshes[:255]
 
         sheets = []
@@ -125,6 +467,71 @@ def detect_uv_sheets(context, group_by: str = "MESH", meshes=None):
     return sheets, warnings
 
 
+def detect_livery_groups(sheets, meshes, group_by: str = "MESH"):
+    """Build manifest livery_groups automatically from '{mesh name}__{group name}' naming."""
+    warnings = []
+    if not sheets:
+        return [], warnings
+
+    groups_map = {}
+    unassigned_count = 0
+
+    if group_by == "MESH":
+        for s in sheets:
+            grp = parse_livery_group_name(s["name"])
+            if grp:
+                groups_map.setdefault(grp, []).append(s["sheet_id"])
+            else:
+                unassigned_count += 1
+    else:
+        mat_groups = {}
+        for obj in meshes:
+            grp = parse_livery_group_name(obj.name)
+            n_polys = len(obj.data.polygons)
+            if n_polys > 0:
+                mat_idx = np.empty(n_polys, dtype=np.int32)
+                obj.data.polygons.foreach_get("material_index", mat_idx)
+                used_indices = np.unique(mat_idx).tolist()
+            else:
+                used_indices = []
+            for idx in used_indices:
+                if 0 <= idx < len(obj.material_slots):
+                    mat = obj.material_slots[idx].material
+                    if mat is not None:
+                        mat_groups.setdefault(mat.name, set()).add(grp)
+
+        for s in sheets:
+            found = mat_groups.get(s["material_name"], set())
+            non_none = {g for g in found if g is not None}
+            if len(non_none) == 1 and None not in found:
+                grp = next(iter(non_none))
+                groups_map.setdefault(grp, []).append(s["sheet_id"])
+            elif len(non_none) > 1 or (len(non_none) == 1 and None in found):
+                warnings.append(
+                    f"Material '{s['name']}' is shared by meshes with conflicting __Group names; left unassigned."
+                )
+                unassigned_count += 1
+            else:
+                unassigned_count += 1
+
+    used_ids = set()
+    livery_groups = []
+    for label in sorted(groups_map.keys(), key=lambda x: x.lower()):
+        if re.search(r"\.\d{3}$", label):
+            warnings.append(
+                f"Auto-group '{label}' ends with a Blender duplicate suffix (e.g. .001). "
+                "Place the number before '__' if this wasn't intended."
+            )
+        livery_groups.append(
+            {
+                "id": _unique_id(_slug_segment(label), used_ids),
+                "label": label,
+                "sheet_ids": sorted(set(groups_map[label])),
+            }
+        )
+    return livery_groups, warnings
+
+
 def _build_views(forward_axis: str):
     fwd = AXIS_VECTORS[forward_axis].normalized()
     up = Vector((0.0, 0.0, 1.0))
@@ -179,7 +586,7 @@ def _collect_world_points(context, meshes):
         eval_obj.to_mesh_clear()
 
     if not all_chunks:
-        raise RuntimeError("Visible objects contain no geometry vertices.")
+        raise RuntimeError("Eligible objects contain no geometry vertices.")
 
     pts = np.vstack(all_chunks)
     if pts.shape[0] > 250000:
@@ -252,7 +659,6 @@ def _replace_opaque_with_shader(nt, from_socket, target_sock, cache):
         cache[from_socket] = from_socket
         return from_socket
 
-    # Principled BSDF with Alpha linked or < 1: preserve cutout/transparency
     alpha_sock = node.inputs.get("Alpha") if node.type == "BSDF_PRINCIPLED" else None
     if alpha_sock is not None and (alpha_sock.is_linked or alpha_sock.default_value < 0.999):
         transp = nt.nodes.new("ShaderNodeBsdfTransparent")
@@ -306,11 +712,41 @@ def _make_uv_material(sheet_id: int, wrap_uvs: bool, orig_mat=None):
     return mat
 
 
+def _make_depth_material(orig_mat=None):
+    """Build a linear View-Z-Depth emission material preserving transparency/alpha cutouts."""
+
+    def build_emit(nt):
+        cam = nt.nodes.new("ShaderNodeCameraData")
+        emit = nt.nodes.new("ShaderNodeEmission")
+        emit.inputs["Strength"].default_value = 1.0
+        nt.links.new(cam.outputs["View Z Depth"], emit.inputs["Color"])
+        return emit.outputs["Emission"]
+
+    if orig_mat is not None and getattr(orig_mat, "use_nodes", True) and orig_mat.node_tree is not None:
+        temp_mat = orig_mat.copy()
+        temp_mat.name = f"_3XAMERTemp_Depth_{orig_mat.name}"
+        nt = temp_mat.node_tree
+        out_node = _find_active_output(nt)
+        if out_node is not None and out_node.inputs["Surface"].is_linked:
+            emit_sock = build_emit(nt)
+            orig_src = out_node.inputs["Surface"].links[0].from_socket
+            new_src = _replace_opaque_with_shader(nt, orig_src, emit_sock, {})
+            if new_src != orig_src:
+                nt.links.new(new_src, out_node.inputs["Surface"])
+            return temp_mat
+        bpy.data.materials.remove(temp_mat)
+
+    mat = bpy.data.materials.new(name="_3XAMERTemp_Depth")
+    _ensure_nodes(mat)
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(build_emit(nt), out.inputs["Surface"])
+    return mat
+
+
 def _convert_shader_socket_to_unlit(nt, from_socket, cache):
-    """Recursively replace BSDF nodes with unlit Emission using Base Color / Color + Alpha.
-    Also bypasses preview wrapper node groups (e.g. 'Paint Bake Preview') that expose an
-    'Original' shader input so baked base textures stay neutral instead of including paint.
-    """
+    """Recursively replace BSDF nodes with unlit Emission using Base Color / Color + Alpha."""
     if from_socket in cache:
         return cache[from_socket]
 
@@ -319,7 +755,6 @@ def _convert_shader_socket_to_unlit(nt, from_socket, cache):
         cache[from_socket] = from_socket
         return from_socket
 
-    # Bypass preview wrapper groups such as "Paint Bake Preview" to reach the underlying shader
     if node.type == "GROUP":
         orig_in = node.inputs.get("Original")
         if orig_in is not None and orig_in.is_linked and orig_in.type == "SHADER":
@@ -514,6 +949,47 @@ def _pack_exr_to_uv_pngs(exr_path: str, uv_hi_path: str, uv_lo_path: str, wrap_u
     gc.collect()
 
 
+def _pack_exr_to_depth_png(exr_path: str, depth_path: str, clip_start: float, clip_end: float):
+    """Pack linear ortho View Z Depth into 24-bit big-endian RGB (A=255 hit, A=0 sky)."""
+    img = bpy.data.images.load(exr_path, check_existing=False)
+    try:
+        w, h = img.size[0], img.size[1]
+        buf = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(buf)
+    finally:
+        bpy.data.images.remove(img)
+
+    rgba = buf.reshape((h, w, 4))[::-1, :, :]
+    depth_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    depth_rgba[:, :, 0] = 255
+    depth_rgba[:, :, 1] = 255
+    depth_rgba[:, :, 2] = 255
+
+    depth_span = max(float(clip_end - clip_start), 1e-6)
+    chunk_rows = 512
+    for y0 in range(0, h, chunk_rows):
+        y1 = min(y0 + chunk_rows, h)
+        strip = rgba[y0:y1]
+        mask = strip[:, :, 3] > 0.5
+        if not np.any(mask):
+            continue
+
+        z_raw = strip[:, :, 0]
+        d_norm = np.clip((z_raw - clip_start) / depth_span, 0.0, 1.0)
+        d24 = np.rint(d_norm * 16777215.0).astype(np.uint32)
+
+        out_strip = depth_rgba[y0:y1]
+        out_strip[mask, 0] = ((d24[mask] >> 16) & 0xFF).astype(np.uint8)
+        out_strip[mask, 1] = ((d24[mask] >> 8) & 0xFF).astype(np.uint8)
+        out_strip[mask, 2] = (d24[mask] & 0xFF).astype(np.uint8)
+        out_strip[mask, 3] = 255
+
+    del rgba, buf
+    save_rgba8_png(depth_path, depth_rgba)
+    del depth_rgba
+    gc.collect()
+
+
 def export_aircraft_package(
     context,
     aircraft_name: str,
@@ -526,6 +1002,10 @@ def export_aircraft_package(
     use_gpu: bool = False,
     sheet_grouping: str = "MESH",
     include_shading_pass: bool = True,
+    auto_group_from_names: bool = True,
+    has_customization: bool = False,
+    customization_collection=None,
+    respect_variant_visibility: bool = True,
 ):
     scene = context.scene
     view_layer = context.view_layer
@@ -537,13 +1017,37 @@ def export_aircraft_package(
         except RuntimeError:
             pass
 
-    meshes = get_visible_meshes(context)
-    if not meshes:
-        raise RuntimeError("No visible mesh objects found in the viewport.")
+    warnings = []
+    cust_plan = None
+    if has_customization:
+        cust_plan = scan_customization_plan(
+            context,
+            customization_collection=customization_collection,
+            respect_variant_visibility=respect_variant_visibility,
+        )
+        warnings.extend(cust_plan["warnings"])
+        if not cust_plan["found"]:
+            raise RuntimeError(cust_plan["warnings"][0])
+        base_meshes = cust_plan["base_meshes"]
+        all_meshes = cust_plan["all_meshes"]
+        if not base_meshes:
+            warnings.append("No non-customization base meshes found; root views/ will be transparent.")
+    else:
+        base_meshes = get_visible_meshes(context)
+        all_meshes = base_meshes
 
-    sheets, warnings = detect_uv_sheets(context, group_by=sheet_grouping)
+    if not all_meshes:
+        raise RuntimeError("No eligible mesh objects found to export.")
+
+    sheets, sheet_warnings = detect_uv_sheets(context, group_by=sheet_grouping, meshes=all_meshes)
+    warnings.extend(sheet_warnings)
     if not sheets:
-        raise RuntimeError("No UV sheets could be generated. Check visible meshes and materials.")
+        raise RuntimeError("No UV sheets could be generated. Check eligible meshes and materials.")
+
+    livery_groups = []
+    if auto_group_from_names:
+        livery_groups, group_warnings = detect_livery_groups(sheets, all_meshes, group_by=sheet_grouping)
+        warnings.extend(group_warnings)
 
     resolved_zip = bpy.path.abspath(output_zip)
     if not resolved_zip.lower().endswith(".zip"):
@@ -584,10 +1088,15 @@ def export_aircraft_package(
     orig_transp_bounces = scene.cycles.transparent_max_bounces
 
     orig_hide_render = {obj: obj.hide_render for obj in scene.objects}
-    orig_data_mats = {obj.data: list(obj.data.materials) for obj in meshes}
+    orig_visible_camera = {
+        obj: obj.visible_camera for obj in scene.objects if hasattr(obj, "visible_camera")
+    }
+    orig_coll_hide_render = {col: col.hide_render for col in bpy.data.collections}
+
+    orig_data_mats = {obj.data: list(obj.data.materials) for obj in all_meshes}
     orig_all_obj_slots = [
         (obj, i, slot.link, slot.material)
-        for obj in meshes
+        for obj in all_meshes
         for i, slot in enumerate(obj.material_slots)
     ]
 
@@ -612,16 +1121,29 @@ def export_aircraft_package(
             while len(mesh_data.materials) > len(mats_list):
                 mesh_data.materials.pop()
 
+    def set_scene_render_visibility(visible_set, shadow_only_set=None):
+        shadow_only = shadow_only_set or set()
+        combined = visible_set | shadow_only
+        temp_set = set(temp_objects)
+        for obj in scene.objects:
+            if obj in temp_set:
+                continue
+            if obj.type in {"MESH", "CURVE", "SURFACE", "META", "FONT", "LIGHT"}:
+                obj.hide_render = obj not in combined
+                if hasattr(obj, "visible_camera"):
+                    obj.visible_camera = obj in visible_set
+
     try:
-        target_set = set(meshes)
-        world_pts = _collect_world_points(context, meshes)
+        # Ensure no parent collection's camera icon blocks rendering of hidden variant collections
+        if has_customization:
+            for col in bpy.data.collections:
+                col.hide_render = False
+
+        # Compute ONE shared bounding box over base + all customization meshes
+        world_pts = _collect_world_points(context, all_meshes)
         pts_min = world_pts.min(axis=0)
         pts_max = world_pts.max(axis=0)
         bbox_center = Vector(((pts_min + pts_max) * 0.5).tolist())
-
-        for obj in scene.objects:
-            if obj.type in {"MESH", "CURVE", "SURFACE", "META", "FONT", "LIGHT"}:
-                obj.hide_render = obj not in target_set
 
         cam_data = bpy.data.cameras.new("_3XAMERTemp_Cam")
         cam_data.type = "ORTHO"
@@ -651,8 +1173,9 @@ def export_aircraft_package(
 
         sheet_id_by_name = {s["name"]: s["sheet_id"] for s in sheets}
 
-        # Cache transparency-aware UV materials per (sheet_id, orig_mat_name)
         uv_mat_cache = {}
+        cel_mat_cache = {}
+        depth_mat_cache = {}
 
         def get_uv_mat(sheet_id: int, orig_mat):
             key = (sheet_id, orig_mat.name if orig_mat is not None else "")
@@ -662,19 +1185,36 @@ def export_aircraft_package(
                 temp_mats.append(m_uv)
             return uv_mat_cache[key]
 
+        def get_cel_mat(orig_mat):
+            key = orig_mat.name if orig_mat is not None else ""
+            if key not in cel_mat_cache:
+                m_cel = _make_cel_white_material(orig_mat)
+                cel_mat_cache[key] = m_cel
+                temp_mats.append(m_cel)
+            return cel_mat_cache[key]
+
+        def get_depth_mat(orig_mat):
+            key = orig_mat.name if orig_mat is not None else ""
+            if key not in depth_mat_cache:
+                m_depth = _make_depth_material(orig_mat)
+                depth_mat_cache[key] = m_depth
+                temp_mats.append(m_depth)
+            return depth_mat_cache[key]
+
         unique_orig_mat_names = set()
-        for obj in meshes:
+        for obj in all_meshes:
             for slot in obj.material_slots:
                 if slot.material is not None:
                     unique_orig_mat_names.add(slot.material.name)
+
+        empty_base_mat = _make_unlit_base_material(None)
+        temp_mats.append(empty_base_mat)
         base_mats = {}
         for mat_name in unique_orig_mat_names:
             orig_mat = bpy.data.materials.get(mat_name)
             m_base = _make_unlit_base_material(orig_mat)
             base_mats[mat_name] = m_base
             temp_mats.append(m_base)
-            empty_base_mat = _make_unlit_base_material(None)
-            temp_mats.append(empty_base_mat)
 
         scene.render.engine = "CYCLES"
         scene.cycles.device = "GPU" if use_gpu else "CPU"
@@ -698,41 +1238,68 @@ def export_aircraft_package(
         right = fwd.cross(up).normalized()
         views = _build_views(forward_axis)
         padding = 1.0 + (margin_percent / 100.0)
-        view_manifest = []
-        file_entries = []
 
-        passes_per_view = 3 if include_shading_pass else 2
-        total_steps = len(views) * passes_per_view
+        # Precompute shared orthographic camera transforms for every view
+        view_cam_transforms = {}
+        for v in views:
+            rot_mat = _look_at_matrix(v["dir"], v["up"])
+            rot_np = np.array(rot_mat.to_3x3(), dtype=np.float32)
+            centered = world_pts - np.array([bbox_center.x, bbox_center.y, bbox_center.z], dtype=np.float32)
+            cam_local = centered @ rot_np
+
+            min_xyz = cam_local.min(axis=0)
+            max_xyz = cam_local.max(axis=0)
+            offset_x = float(0.5 * (min_xyz[0] + max_xyz[0]))
+            offset_y = float(0.5 * (min_xyz[1] + max_xyz[1]))
+            span_x = float(max_xyz[0] - min_xyz[0])
+            span_y = float(max_xyz[1] - min_xyz[1])
+            depth = float(max_xyz[2] - min_xyz[2])
+
+            ortho_scale = max(span_x, span_y, 0.1) * padding
+            cam_dist = float(max_xyz[2]) + max(depth, 1.0) * 0.5 + 2.0
+            cam_mw = Matrix.Translation(
+                bbox_center + (rot_mat @ Vector((offset_x, offset_y, cam_dist)))
+            ) @ rot_mat
+            clip_start = max(0.01, (cam_dist - float(max_xyz[2])) * 0.5)
+            clip_end = (cam_dist - float(min_xyz[2])) + max(depth, 1.0) + 10.0
+
+            view_cam_transforms[v["id"]] = (cam_mw, ortho_scale, clip_start, clip_end)
+
+        render_jobs = [
+            {
+                "is_base": True,
+                "id": "base",
+                "rel_prefix": "views",
+                "meshes": base_meshes,
+                "shadow_casters": set(),
+            }
+        ]
+        if has_customization and cust_plan is not None:
+            base_set = set(base_meshes)
+            for layer_id, layer_info in cust_plan["layers"].items():
+                render_jobs.append(
+                    {
+                        "is_base": False,
+                        "id": layer_id,
+                        "rel_prefix": f"layers/{layer_id}/views",
+                        "meshes": layer_info["meshes"],
+                        "shadow_casters": base_set,
+                    }
+                )
+
+        include_depth = has_customization
+        passes_per_view = 2 + (1 if include_shading_pass else 0) + (1 if include_depth else 0)
+        total_steps = len(render_jobs) * len(views) * passes_per_view
         step_idx = 0
         if wm is not None:
             wm.progress_begin(0, total_steps)
             progress_started = True
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # --- PASS 1: Transparency-aware UV ST-map lookup ---
-            if sheet_grouping == "MESH":
-                for obj in meshes:
-                    s_id = sheet_id_by_name.get(obj.name)
-                    if s_id is None:
-                        continue
-                    if len(obj.material_slots) == 0:
-                        obj.data.materials.append(None)
-                    for slot in obj.material_slots:
-                        orig_m = slot.material
-                        slot.link = "OBJECT"
-                        slot.material = get_uv_mat(s_id, orig_m)
-            else:
-                for mesh_data, mats_list in orig_data_mats.items():
-                    for i, orig_m in enumerate(mats_list):
-                        if orig_m and orig_m.name in sheet_id_by_name and i < len(mesh_data.materials):
-                            mesh_data.materials[i] = get_uv_mat(sheet_id_by_name[orig_m.name], orig_m)
-                for obj, idx, orig_link, orig_m in orig_all_obj_slots:
-                    if orig_link == "OBJECT" and orig_m and orig_m.name in sheet_id_by_name:
-                        obj.material_slots[idx].material = get_uv_mat(sheet_id_by_name[orig_m.name], orig_m)
+        view_manifest = []
+        layer_views_manifest = {}
+        file_entries = []
 
-            if sun_obj is not None:
-                sun_obj.hide_render = True
-            view_layer.material_override = None
+        def apply_exr_settings():
             scene.cycles.samples = 1
             scene.cycles.use_denoising = False
             scene.cycles.pixel_filter_type = "BOX"
@@ -746,182 +1313,251 @@ def export_aircraft_package(
             scene.render.image_settings.color_depth = "32"
             scene.render.image_settings.exr_codec = "ZIP"
 
-            view_cam_transforms = {}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for job in render_jobs:
+                job_meshes = job["meshes"]
+                job_set = set(job_meshes)
+                rel_prefix = job["rel_prefix"]
+                shadow_only_set = job["shadow_casters"] - job_set
 
-            for v in views:
-                print(f"[3XAMER] ({step_idx + 1}/{total_steps}) UV pass: {v['id']}")
-                rot_mat = _look_at_matrix(v["dir"], v["up"])
-                rot_np = np.array(rot_mat.to_3x3(), dtype=np.float32)
-                centered = world_pts - np.array([bbox_center.x, bbox_center.y, bbox_center.z], dtype=np.float32)
-                cam_local = centered @ rot_np
+                if not job["is_base"]:
+                    layer_views_manifest[job["id"]] = {}
 
-                min_xyz = cam_local.min(axis=0)
-                max_xyz = cam_local.max(axis=0)
-                offset_x = float(0.5 * (min_xyz[0] + max_xyz[0]))
-                offset_y = float(0.5 * (min_xyz[1] + max_xyz[1]))
-                span_x = float(max_xyz[0] - min_xyz[0])
-                span_y = float(max_xyz[1] - min_xyz[1])
-                depth = float(max_xyz[2] - min_xyz[2])
-
-                ortho_scale = max(span_x, span_y, 0.1) * padding
-                cam_dist = float(max_xyz[2]) + max(depth, 1.0) * 0.5 + 2.0
-                cam_obj.matrix_world = Matrix.Translation(
-                    bbox_center + (rot_mat @ Vector((offset_x, offset_y, cam_dist)))
-                ) @ rot_mat
-                cam_data.ortho_scale = ortho_scale
-                cam_data.clip_start = max(0.01, (cam_dist - float(max_xyz[2])) * 0.5)
-                cam_data.clip_end = (cam_dist - float(min_xyz[2])) + max(depth, 1.0) + 10.0
-
-                view_cam_transforms[v["id"]] = (
-                    cam_obj.matrix_world.copy(),
-                    ortho_scale,
-                    cam_data.clip_start,
-                    cam_data.clip_end,
-                )
-
-                view_dir = os.path.join(tmpdir, "views", v["id"])
-                os.makedirs(view_dir, exist_ok=True)
-                temp_exr = os.path.join(view_dir, "uv_raw.exr")
-                uv_hi_abs = os.path.join(view_dir, "uv_hi.png")
-                uv_lo_abs = os.path.join(view_dir, "uv_lo.png")
-
-                scene.render.filepath = temp_exr
-                bpy.ops.render.render(write_still=True)
-                _pack_exr_to_uv_pngs(temp_exr, uv_hi_abs, uv_lo_abs, wrap_uvs=wrap_uvs)
-                os.remove(temp_exr)
-
-                file_entries.append((f"views/{v['id']}/uv_hi.png", uv_hi_abs))
-                file_entries.append((f"views/{v['id']}/uv_lo.png", uv_lo_abs))
-                step_idx += 1
-                if wm is not None:
-                    wm.progress_update(step_idx)
-
-            # --- PASS 2: Unlit original base texture / baked emission pass ---
-            restore_original_materials()
-            for obj in meshes:
-                if len(obj.material_slots) == 0:
-                    obj.data.materials.append(empty_base_mat)
-            for mesh_data, mats_list in orig_data_mats.items():
-                for i, orig_m in enumerate(mats_list):
-                    if i < len(mesh_data.materials):
-                        mesh_data.materials[i] = (
-                            base_mats[orig_m.name]
-                            if orig_m and orig_m.name in base_mats
-                            else empty_base_mat
-                        )
-            for obj, idx, orig_link, orig_m in orig_all_obj_slots:
-                if orig_link == "OBJECT" and idx < len(obj.material_slots):
-                    obj.material_slots[idx].material = (
-                        base_mats[orig_m.name]
-                        if orig_m and orig_m.name in base_mats
-                        else empty_base_mat
-                    )
-
-            if sun_obj is not None:
-                sun_obj.hide_render = True
-            view_layer.material_override = None
-            scene.cycles.samples = max(1, min(shading_samples, 8))
-            scene.cycles.use_denoising = False
-            scene.cycles.pixel_filter_type = orig_cycles_filter_type
-            scene.cycles.filter_width = orig_cycles_filter_width
-            scene.cycles.max_bounces = 0
-            scene.view_settings.view_transform = "Standard"
-            scene.render.image_settings.file_format = "PNG"
-            scene.render.image_settings.color_mode = "RGBA"
-            scene.render.image_settings.color_depth = "8"
-
-            for v in views:
-                print(f"[3XAMER] ({step_idx + 1}/{total_steps}) Base texture pass: {v['id']}")
-                mw, ortho_scale, c_start, c_end = view_cam_transforms[v["id"]]
-                cam_obj.matrix_world = mw
-                cam_data.ortho_scale = ortho_scale
-                cam_data.clip_start = c_start
-                cam_data.clip_end = c_end
-
-                base_abs = os.path.join(tmpdir, "views", v["id"], "base.png")
-                scene.render.filepath = base_abs
-                bpy.ops.render.render(write_still=True)
-                file_entries.append((f"views/{v['id']}/base.png", base_abs))
-
-                view_entry = {
-                    "id": v["id"],
-                    "label": v["label"],
-                    "category": v["category"],
-                    "ortho_scale": round(ortho_scale, 4),
-                    "uv_hi": f"views/{v['id']}/uv_hi.png",
-                    "uv_lo": f"views/{v['id']}/uv_lo.png",
-                    "base": f"views/{v['id']}/base.png",
-                }
-                if include_shading_pass:
-                    view_entry["shading"] = f"views/{v['id']}/shading.png"
-                view_manifest.append(view_entry)
-
-                step_idx += 1
-                if wm is not None:
-                    wm.progress_update(step_idx)
-
-            # --- PASS 3 (optional): Transparency-aware linear direct-sun pass ---
-            if include_shading_pass and sun_obj is not None:
+                # --- PASS 1: Transparency-aware UV ST-map lookup ---
                 restore_original_materials()
-                cel_mat_cache = {}
-
-                def get_cel_mat(orig_mat):
-                    key = orig_mat.name if orig_mat is not None else ""
-                    if key not in cel_mat_cache:
-                        m_cel = _make_cel_white_material(orig_mat)
-                        cel_mat_cache[key] = m_cel
-                        temp_mats.append(m_cel)
-                    return cel_mat_cache[key]
-
-                for obj in meshes:
-                    if len(obj.material_slots) == 0:
-                        obj.data.materials.append(None)
-                    for slot in obj.material_slots:
-                        orig_m = slot.material
-                        slot.link = "OBJECT"
-                        slot.material = get_cel_mat(orig_m)
-
-                sun_obj.hide_render = False
+                set_scene_render_visibility(job_set)
+                if sun_obj is not None:
+                    sun_obj.hide_render = True
                 view_layer.material_override = None
-                scene.cycles.samples = shading_samples
-                scene.cycles.use_denoising = False
-                scene.cycles.max_bounces = 0
-                scene.view_settings.view_transform = "Raw"
-                scene.render.image_settings.file_format = "PNG"
-                scene.render.image_settings.color_mode = "RGBA"
-                scene.render.image_settings.color_depth = "8"
+
+                if sheet_grouping == "MESH":
+                    for obj in job_meshes:
+                        s_id = sheet_id_by_name.get(obj.name)
+                        if s_id is None:
+                            continue
+                        if len(obj.material_slots) == 0:
+                            obj.data.materials.append(None)
+                        for slot in obj.material_slots:
+                            orig_m = slot.material
+                            slot.link = "OBJECT"
+                            slot.material = get_uv_mat(s_id, orig_m)
+                else:
+                    touched_datas = {obj.data for obj in job_meshes}
+                    for mesh_data in touched_datas:
+                        mats_list = orig_data_mats[mesh_data]
+                        for i, orig_m in enumerate(mats_list):
+                            if orig_m and orig_m.name in sheet_id_by_name and i < len(mesh_data.materials):
+                                mesh_data.materials[i] = get_uv_mat(sheet_id_by_name[orig_m.name], orig_m)
+                    for obj, idx, orig_link, orig_m in orig_all_obj_slots:
+                        if obj in job_set and orig_link == "OBJECT" and orig_m and orig_m.name in sheet_id_by_name:
+                            obj.material_slots[idx].material = get_uv_mat(sheet_id_by_name[orig_m.name], orig_m)
+
+                apply_exr_settings()
 
                 for v in views:
-                    print(f"[3XAMER] ({step_idx + 1}/{total_steps}) Cel shading pass: {v['id']}")
+                    print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] UV pass: {v['id']}")
                     mw, ortho_scale, c_start, c_end = view_cam_transforms[v["id"]]
                     cam_obj.matrix_world = mw
                     cam_data.ortho_scale = ortho_scale
                     cam_data.clip_start = c_start
                     cam_data.clip_end = c_end
 
-                    horiz_cam = Vector((v["dir"].x, v["dir"].y, 0.0))
-                    if horiz_cam.length < 1e-4:
-                        horiz_cam = (fwd * 0.8 + right * 0.4).normalized()
-                    else:
-                        horiz_cam.normalize()
-                    cam_right = up.cross(horiz_cam).normalized()
-                    sun_dir_to_sun = (up * 0.87 + horiz_cam * 0.46 + cam_right * 0.16).normalized()
-                    sun_obj.matrix_world = _look_at_matrix(sun_dir_to_sun, up)
+                    view_dir = os.path.join(tmpdir, *rel_prefix.split("/"), v["id"])
+                    os.makedirs(view_dir, exist_ok=True)
+                    temp_exr = os.path.join(view_dir, "uv_raw.exr")
+                    uv_hi_abs = os.path.join(view_dir, "uv_hi.png")
+                    uv_lo_abs = os.path.join(view_dir, "uv_lo.png")
 
-                    shading_abs = os.path.join(tmpdir, "views", v["id"], "shading.png")
-                    scene.render.filepath = shading_abs
+                    scene.render.filepath = temp_exr
                     bpy.ops.render.render(write_still=True)
-                    file_entries.append((f"views/{v['id']}/shading.png", shading_abs))
+                    _pack_exr_to_uv_pngs(temp_exr, uv_hi_abs, uv_lo_abs, wrap_uvs=wrap_uvs)
+                    os.remove(temp_exr)
+
+                    file_entries.append((f"{rel_prefix}/{v['id']}/uv_hi.png", uv_hi_abs))
+                    file_entries.append((f"{rel_prefix}/{v['id']}/uv_lo.png", uv_lo_abs))
                     step_idx += 1
                     if wm is not None:
                         wm.progress_update(step_idx)
 
+                # --- PASS 2: Unlit original base texture pass ---
+                restore_original_materials()
+                set_scene_render_visibility(job_set)
+                if sun_obj is not None:
+                    sun_obj.hide_render = True
+                view_layer.material_override = None
+
+                for obj in job_meshes:
+                    if len(obj.material_slots) == 0:
+                        obj.data.materials.append(empty_base_mat)
+                touched_datas = {obj.data for obj in job_meshes}
+                for mesh_data in touched_datas:
+                    mats_list = orig_data_mats[mesh_data]
+                    for i, orig_m in enumerate(mats_list):
+                        if i < len(mesh_data.materials):
+                            mesh_data.materials[i] = (
+                                base_mats[orig_m.name]
+                                if orig_m and orig_m.name in base_mats
+                                else empty_base_mat
+                            )
+                for obj, idx, orig_link, orig_m in orig_all_obj_slots:
+                    if obj in job_set and orig_link == "OBJECT" and idx < len(obj.material_slots):
+                        obj.material_slots[idx].material = (
+                            base_mats[orig_m.name]
+                            if orig_m and orig_m.name in base_mats
+                            else empty_base_mat
+                        )
+
+                scene.cycles.samples = max(1, min(shading_samples, 8))
+                scene.cycles.use_denoising = False
+                scene.cycles.pixel_filter_type = orig_cycles_filter_type
+                scene.cycles.filter_width = orig_cycles_filter_width
+                scene.cycles.max_bounces = 0
+                scene.view_settings.view_transform = "Standard"
+                scene.render.image_settings.file_format = "PNG"
+                scene.render.image_settings.color_mode = "RGBA"
+                scene.render.image_settings.color_depth = "8"
+
+                for v in views:
+                    print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Base pass: {v['id']}")
+                    mw, ortho_scale, c_start, c_end = view_cam_transforms[v["id"]]
+                    cam_obj.matrix_world = mw
+                    cam_data.ortho_scale = ortho_scale
+                    cam_data.clip_start = c_start
+                    cam_data.clip_end = c_end
+
+                    view_dir = os.path.join(tmpdir, *rel_prefix.split("/"), v["id"])
+                    base_abs = os.path.join(view_dir, "base.png")
+                    scene.render.filepath = base_abs
+                    bpy.ops.render.render(write_still=True)
+                    file_entries.append((f"{rel_prefix}/{v['id']}/base.png", base_abs))
+
+                    if job["is_base"]:
+                        view_entry = {
+                            "id": v["id"],
+                            "label": v["label"],
+                            "category": v["category"],
+                            "ortho_scale": round(ortho_scale, 4),
+                            "uv_hi": f"{rel_prefix}/{v['id']}/uv_hi.png",
+                            "uv_lo": f"{rel_prefix}/{v['id']}/uv_lo.png",
+                            "base": f"{rel_prefix}/{v['id']}/base.png",
+                        }
+                        if include_shading_pass:
+                            view_entry["shading"] = f"{rel_prefix}/{v['id']}/shading.png"
+                        if include_depth:
+                            view_entry["depth"] = f"{rel_prefix}/{v['id']}/depth.png"
+                        view_manifest.append(view_entry)
+                    else:
+                        layer_view_entry = {
+                            "uv_hi": f"{rel_prefix}/{v['id']}/uv_hi.png",
+                            "uv_lo": f"{rel_prefix}/{v['id']}/uv_lo.png",
+                            "base": f"{rel_prefix}/{v['id']}/base.png",
+                        }
+                        if include_shading_pass:
+                            layer_view_entry["shading"] = f"{rel_prefix}/{v['id']}/shading.png"
+                        if include_depth:
+                            layer_view_entry["depth"] = f"{rel_prefix}/{v['id']}/depth.png"
+                        layer_views_manifest[job["id"]][v["id"]] = layer_view_entry
+
+                    step_idx += 1
+                    if wm is not None:
+                        wm.progress_update(step_idx)
+
+                # --- PASS 3 (optional): Transparency-aware direct-sun cel pass ---
+                if include_shading_pass and sun_obj is not None:
+                    restore_original_materials()
+                    set_scene_render_visibility(job_set, shadow_only_set)
+                    pass3_objs = job_set | shadow_only_set
+                    for obj in pass3_objs:
+                        if len(obj.material_slots) == 0:
+                            obj.data.materials.append(None)
+                        for slot in obj.material_slots:
+                            orig_m = slot.material
+                            slot.link = "OBJECT"
+                            slot.material = get_cel_mat(orig_m)
+
+                    sun_obj.hide_render = False
+                    view_layer.material_override = None
+                    scene.cycles.samples = shading_samples
+                    scene.cycles.use_denoising = False
+                    scene.cycles.max_bounces = 0
+                    scene.view_settings.view_transform = "Raw"
+                    scene.render.image_settings.file_format = "PNG"
+                    scene.render.image_settings.color_mode = "RGBA"
+                    scene.render.image_settings.color_depth = "8"
+
+                    for v in views:
+                        print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Cel pass: {v['id']}")
+                        mw, ortho_scale, c_start, c_end = view_cam_transforms[v["id"]]
+                        cam_obj.matrix_world = mw
+                        cam_data.ortho_scale = ortho_scale
+                        cam_data.clip_start = c_start
+                        cam_data.clip_end = c_end
+
+                        horiz_cam = Vector((v["dir"].x, v["dir"].y, 0.0))
+                        if horiz_cam.length < 1e-4:
+                            horiz_cam = (fwd * 0.8 + right * 0.4).normalized()
+                        else:
+                            horiz_cam.normalize()
+                        cam_right = up.cross(horiz_cam).normalized()
+                        sun_dir_to_sun = (up * 0.87 + horiz_cam * 0.46 + cam_right * 0.16).normalized()
+                        sun_obj.matrix_world = _look_at_matrix(sun_dir_to_sun, up)
+
+                        view_dir = os.path.join(tmpdir, *rel_prefix.split("/"), v["id"])
+                        shading_abs = os.path.join(view_dir, "shading.png")
+                        scene.render.filepath = shading_abs
+                        bpy.ops.render.render(write_still=True)
+                        file_entries.append((f"{rel_prefix}/{v['id']}/shading.png", shading_abs))
+                        step_idx += 1
+                        if wm is not None:
+                            wm.progress_update(step_idx)
+
+                # --- PASS 4 (customization only): 24-bit linear orthographic depth pass ---
+                if include_depth:
+                    restore_original_materials()
+                    set_scene_render_visibility(job_set)
+                    if sun_obj is not None:
+                        sun_obj.hide_render = True
+                    view_layer.material_override = None
+
+                    for obj in job_meshes:
+                        if len(obj.material_slots) == 0:
+                            obj.data.materials.append(None)
+                        for slot in obj.material_slots:
+                            orig_m = slot.material
+                            slot.link = "OBJECT"
+                            slot.material = get_depth_mat(orig_m)
+
+                    apply_exr_settings()
+
+                    for v in views:
+                        print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Depth pass: {v['id']}")
+                        mw, ortho_scale, c_start, c_end = view_cam_transforms[v["id"]]
+                        cam_obj.matrix_world = mw
+                        cam_data.ortho_scale = ortho_scale
+                        cam_data.clip_start = c_start
+                        cam_data.clip_end = c_end
+
+                        view_dir = os.path.join(tmpdir, *rel_prefix.split("/"), v["id"])
+                        depth_exr = os.path.join(view_dir, "depth_raw.exr")
+                        depth_abs = os.path.join(view_dir, "depth.png")
+
+                        scene.render.filepath = depth_exr
+                        bpy.ops.render.render(write_still=True)
+                        _pack_exr_to_depth_png(depth_exr, depth_abs, c_start, c_end)
+                        os.remove(depth_exr)
+
+                        file_entries.append((f"{rel_prefix}/{v['id']}/depth.png", depth_abs))
+                        step_idx += 1
+                        if wm is not None:
+                            wm.progress_update(step_idx)
+
             checksums = {rel: _sha256_file(abs_p) for rel, abs_p in file_entries}
             manifest = {
-                "schema_version": SCHEMA_VERSION,
+                "schema_version": SCHEMA_VERSION_CUSTOM if has_customization else SCHEMA_VERSION_STANDARD,
                 "shading_model": "direct_lambert" if include_shading_pass else "unlit",
                 "sheet_grouping": sheet_grouping.lower(),
-                "aircraft_name": aircraft_name.strip() or _safe_slug(bpy.path.basename(bpy.data.filepath) or "aircraft"),
+                "aircraft_name": aircraft_name.strip()
+                or _safe_slug(bpy.path.basename(bpy.data.filepath) or "aircraft"),
                 "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "generator": GENERATOR_ID,
                 "forward_axis": forward_axis,
@@ -931,6 +1567,25 @@ def export_aircraft_package(
                 "views": view_manifest,
                 "files": checksums,
             }
+            if livery_groups:
+                manifest["livery_groups"] = livery_groups
+
+            if has_customization and cust_plan is not None:
+                layers_manifest = {}
+                for layer_id, layer_info in cust_plan["layers"].items():
+                    layers_manifest[layer_id] = {
+                        "id": layer_info["id"],
+                        "label": layer_info["label"],
+                        "path": layer_info["path"],
+                        "mesh_count": len(layer_info["meshes"]),
+                        "views": layer_views_manifest.get(layer_id, {}),
+                    }
+                manifest["customization"] = {
+                    "root_collection": cust_plan["root_name"],
+                    "depth_encoding": "rgb24_norm",
+                    "layers": layers_manifest,
+                    "categories": cust_plan["categories"],
+                }
 
             manifest_abs = os.path.join(tmpdir, "manifest.json")
             with open(manifest_abs, "w", encoding="utf-8") as mf:
@@ -950,7 +1605,8 @@ def export_aircraft_package(
                     os.remove(tmp_zip)
                 raise
 
-        return resolved_zip, len(sheets), len(views), warnings
+        layer_count = len(cust_plan["layers"]) if (has_customization and cust_plan is not None) else 0
+        return resolved_zip, len(sheets), len(views), layer_count, warnings
 
     finally:
         if progress_started and wm is not None:
@@ -976,6 +1632,16 @@ def export_aircraft_package(
         for obj, was_hidden in orig_hide_render.items():
             try:
                 obj.hide_render = was_hidden
+            except ReferenceError:
+                pass
+        for obj, was_visible in orig_visible_camera.items():
+            try:
+                obj.visible_camera = was_visible
+            except ReferenceError:
+                pass
+        for col, was_hidden in orig_coll_hide_render.items():
+            try:
+                col.hide_render = was_hidden
             except ReferenceError:
                 pass
 

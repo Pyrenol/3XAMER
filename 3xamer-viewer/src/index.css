@@ -940,3 +940,150 @@ input[type="text"]::placeholder {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* Customization panel (Outliner / Explorer tree) */
+.customization-section {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cust-tree-box {
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cust-chevron {
+  font-size: 10px;
+  color: var(--muted-dim);
+  line-height: 1;
+}
+
+.cust-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cust-tree-node {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cust-tree-node.is-root {
+  padding: 2px 0;
+}
+
+.cust-tree-node.is-child {
+  padding: 6px 0 4px 14px;
+}
+
+/* Vertical trunk line only for nested branches */
+.cust-tree-node.is-child::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.cust-tree-node.is-child:last-child::before {
+  bottom: calc(100% - 14px);
+}
+
+/* Horizontal elbow connector only for nested branches */
+.cust-tree-node.is-child::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 14px;
+  width: 8px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+.cust-tree-children {
+  margin-top: 4px;
+  margin-left: 4px;
+  padding-left: 4px;
+}
+
+.cust-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cust-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.cust-badge {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--highlight);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.cust-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cust-options button {
+  background: var(--surface);
+  color: var(--muted);
+  border-color: var(--border);
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
+.cust-options button:hover:not(:disabled):not(.active) {
+  background: var(--bg);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.cust-options button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.cust-options button.is-empty:not(.active) {
+  border-style: dashed;
+  color: var(--muted-dim);
+}
+
+.cust-branch-dot {
+  margin-left: 4px;
+  opacity: 0.65;
+  font-weight: 700;
+}
+
+.cust-empty-note {
+  font-size: 10px;
+  color: var(--muted-dim);
+  font-style: italic;
+}
