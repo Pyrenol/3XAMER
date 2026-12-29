@@ -22,11 +22,18 @@ from bpy.props import (
 
 if "exporter" in locals():
     import importlib
-    from . import png_writer
+
+    from . import common, materials, packing, png_writer, render_state, scene_scan
+
+    importlib.reload(common)
     importlib.reload(png_writer)
+    importlib.reload(packing)
+    importlib.reload(materials)
+    importlib.reload(scene_scan)
+    importlib.reload(render_state)
     importlib.reload(exporter)
 else:
-    from . import exporter
+    from . import exporter, scene_scan
 
 _preview_cache = {"key": None, "data": None}
 
@@ -41,16 +48,15 @@ def _layer_coll_signature(layer_coll):
     )
 
 
-def _get_cached_preview_info(context, props):
+def _get_cached_preview_info(context, props, cust_coll):
     vl = context.view_layer
-    cust_coll = exporter.resolve_customization_collection(props.customization_collection)
     cust_coll_name = cust_coll.name if cust_coll is not None else ""
 
     mesh_sig = tuple(
         (
             o.name,
             o.hide_viewport,
-            exporter._safe_hide_get(o, vl),
+            scene_scan.safe_hide_get(o, vl),
             o.visible_get(view_layer=vl),
             len(o.data.polygons),
             tuple(s.material.name if s.material else "" for s in o.material_slots),
@@ -75,7 +81,7 @@ def _get_cached_preview_info(context, props):
         warnings = []
         cust_plan = None
         if props.has_customization:
-            cust_plan = exporter.scan_customization_plan(
+            cust_plan = scene_scan.scan_customization_plan(
                 context,
                 customization_collection=props.customization_collection,
                 respect_variant_visibility=props.respect_variant_visibility,
@@ -84,18 +90,25 @@ def _get_cached_preview_info(context, props):
             base_meshes = cust_plan["base_meshes"]
             all_meshes = cust_plan["all_meshes"]
         else:
-            base_meshes = exporter.get_visible_meshes(context)
+            base_meshes = scene_scan.get_visible_meshes(context)
             all_meshes = base_meshes
 
-        sheets, sheet_warnings = exporter.detect_uv_sheets(
-            context, group_by=props.sheet_grouping, meshes=all_meshes
+        used_mats_cache = {}
+        sheets, sheet_warnings = scene_scan.detect_uv_sheets(
+            context,
+            group_by=props.sheet_grouping,
+            meshes=all_meshes,
+            used_mats_cache=used_mats_cache,
         )
         warnings.extend(sheet_warnings)
 
         groups = []
         if props.auto_group_from_names and sheets:
-            groups, group_warnings = exporter.detect_livery_groups(
-                sheets, all_meshes, group_by=props.sheet_grouping
+            groups, group_warnings = scene_scan.detect_livery_groups(
+                sheets,
+                all_meshes,
+                group_by=props.sheet_grouping,
+                used_mats_cache=used_mats_cache,
             )
             warnings.extend(group_warnings)
 
@@ -278,20 +291,20 @@ class XAMER_PT_panel(bpy.types.Panel):
         col.prop(props, "use_gpu")
 
         # Customization section
+        resolved_cust = scene_scan.resolve_customization_collection(props.customization_collection)
         layout.separator()
         cust_box = layout.box()
         cust_box.prop(props, "has_customization", icon="OUTLINER_COLLECTION")
         if props.has_customization:
             cust_box.prop(props, "customization_collection")
             cust_box.prop(props, "respect_variant_visibility")
-            resolved = exporter.resolve_customization_collection(props.customization_collection)
-            if props.customization_collection is None and resolved is not None:
-                cust_box.label(text=f"Auto-detected: {resolved.name}", icon="INFO")
-            elif resolved is None:
+            if props.customization_collection is None and resolved_cust is not None:
+                cust_box.label(text=f"Auto-detected: {resolved_cust.name}", icon="INFO")
+            elif resolved_cust is None:
                 cust_box.label(text="Select a Customization collection", icon="ERROR")
 
         # Live export preview summary
-        info = _get_cached_preview_info(context, props)
+        info = _get_cached_preview_info(context, props, resolved_cust)
         sheets = info["sheets"]
         groups = info["groups"]
         warnings = info["warnings"]

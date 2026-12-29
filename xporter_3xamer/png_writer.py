@@ -1,12 +1,14 @@
+import hashlib
 import struct
 import zlib
+
 import numpy as np
 
 
-def save_rgba8_png(filepath: str, rgba_uint8_top_down: np.ndarray) -> None:
-    """Write a lossless 8-bit RGBA PNG (top-down row order) using only stdlib + numpy.
+def save_rgba8_png(filepath: str, rgba_uint8_top_down: np.ndarray) -> str:
+    """Write a lossless 8-bit RGBA PNG (top-down row order) and return its SHA-256 hex digest.
 
-    Bypasses Blender's color management and dithering so packed UV bytes stay bit-exact.
+    Bypasses Blender's color management and dithering so packed UV/depth bytes stay bit-exact.
     """
     if rgba_uint8_top_down.ndim != 3 or rgba_uint8_top_down.shape[2] != 4:
         raise ValueError(f"Expected (H, W, 4) array, got {rgba_uint8_top_down.shape}")
@@ -25,10 +27,9 @@ def save_rgba8_png(filepath: str, rgba_uint8_top_down: np.ndarray) -> None:
     idat_parts = []
     for y0 in range(0, height, chunk_rows):
         y1 = min(y0 + chunk_rows, height)
-        n = y1 - y0
-        view = buf[:n]
+        view = buf[: y1 - y0]
         view[:, 1:] = rows_2d[y0:y1]
-        data = compressor.compress(view.tobytes())
+        data = compressor.compress(memoryview(view))
         if data:
             idat_parts.append(data)
     tail = compressor.flush()
@@ -36,14 +37,24 @@ def save_rgba8_png(filepath: str, rgba_uint8_top_down: np.ndarray) -> None:
         idat_parts.append(tail)
     idat = b"".join(idat_parts)
 
-    def make_chunk(chunk_type: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
-
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    digest = hashlib.sha256()
 
     with open(filepath, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n")
-        f.write(make_chunk(b"IHDR", ihdr))
-        f.write(make_chunk(b"IDAT", idat))
-        f.write(make_chunk(b"IEND", b""))
+        def write_bytes(payload: bytes) -> None:
+            f.write(payload)
+            digest.update(payload)
+
+        def write_chunk(chunk_type: bytes, data: bytes) -> None:
+            crc = zlib.crc32(data, zlib.crc32(chunk_type)) & 0xFFFFFFFF
+            write_bytes(struct.pack(">I", len(data)))
+            write_bytes(chunk_type)
+            write_bytes(data)
+            write_bytes(struct.pack(">I", crc))
+
+        write_bytes(b"\x89PNG\r\n\x1a\n")
+        write_chunk(b"IHDR", ihdr)
+        write_chunk(b"IDAT", idat)
+        write_chunk(b"IEND", b"")
+
+    return digest.hexdigest()
