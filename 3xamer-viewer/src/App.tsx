@@ -137,6 +137,27 @@ export default function App() {
     return getRenderSourcesForView(pkg.manifest, activeView, activeLayerIds);
   }, [pkg, activeView, activeLayerIds]);
 
+  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!pkg) {
+      setThumbUrls({});
+      return;
+    }
+    const created: Record<string, string> = {};
+    for (const v of pkg.manifest.views) {
+      if (!v.thumb) continue;
+      const blob = pkg.fileBlobs.get(v.thumb);
+      if (blob) created[v.id] = URL.createObjectURL(blob);
+    }
+    setThumbUrls(created);
+    return () => {
+      for (const url of Object.values(created)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, [pkg]);
+
   const orderedViews = useMemo(() => {
     if (!pkg) {
       return {
@@ -805,7 +826,12 @@ export default function App() {
               }}
               style={{ display: readyViews[view.id] ? "block" : "none" }}
             />
-            {!readyViews[view.id] && <span className="placeholder">Rendering…</span>}
+            {!readyViews[view.id] &&
+              (thumbUrls[view.id] ? (
+                <img src={thumbUrls[view.id]} alt={view.label} />
+              ) : (
+                <span className="placeholder">Rendering…</span>
+              ))}
           </div>
         </button>
         <div className="preview-label">

@@ -24,7 +24,12 @@ from .materials import (
     make_unlit_base_material,
     make_uv_material,
 )
-from .packing import pack_exr_to_depth_png, pack_exr_to_uv_pngs
+from .packing import (
+    analyze_and_pack_depth_exr,
+    pack_exr_to_shading_map,
+    pack_exr_to_uv_maps,
+    save_thumbnail_webp,
+)
 from .render_state import RenderStateBackup
 from .scene_scan import (
     detect_livery_groups,
@@ -133,11 +138,11 @@ def _apply_camera(cam_obj, cam_data, cam_transform):
     cam_data.clip_end = c_end
 
 
-def _configure_exr_settings(scene):
-    scene.cycles.samples = 1
+def _configure_exr_settings(scene, samples: int = 1, filter_type: str = "BOX", filter_width: float = 0.01):
+    scene.cycles.samples = samples
     scene.cycles.use_denoising = False
-    scene.cycles.pixel_filter_type = "BOX"
-    scene.cycles.filter_width = 0.01
+    scene.cycles.pixel_filter_type = filter_type
+    scene.cycles.filter_width = filter_width
     scene.cycles.max_bounces = 0
     scene.view_settings.view_transform = "Raw"
     img_s = scene.render.image_settings
@@ -149,19 +154,31 @@ def _configure_exr_settings(scene):
     img_s.exr_codec = "ZIP"
 
 
-def _configure_png_settings(scene, samples: int, view_transform: str, filter_type: str, filter_width: float):
+def _configure_base_image_settings(
+    scene,
+    samples: int,
+    filter_type: str,
+    filter_width: float,
+    use_webp_base: bool,
+):
     scene.cycles.samples = samples
     scene.cycles.use_denoising = False
     scene.cycles.pixel_filter_type = filter_type
     scene.cycles.filter_width = filter_width
     scene.cycles.max_bounces = 0
-    scene.view_settings.view_transform = view_transform
+    scene.view_settings.view_transform = "Standard"
     img_s = scene.render.image_settings
     if hasattr(img_s, "media_type"):
         img_s.media_type = "IMAGE"
-    img_s.file_format = "PNG"
-    img_s.color_mode = "RGBA"
-    img_s.color_depth = "8"
+    if use_webp_base:
+        img_s.file_format = "WEBP"
+        img_s.color_mode = "RGBA"
+        img_s.quality = 88
+    else:
+        img_s.file_format = "PNG"
+        img_s.color_mode = "RGBA"
+        img_s.color_depth = "8"
+        img_s.compression = 90
 
 
 def _assign_uv_materials(
@@ -242,6 +259,7 @@ def _build_manifest(
     livery_groups: list,
     view_manifest: list,
     layer_views_manifest: dict,
+    layer_skipped_manifest: dict,
     checksums: dict,
     cust_plan,
 ):
@@ -264,16 +282,20 @@ def _build_manifest(
         manifest["livery_groups"] = livery_groups
 
     if has_customization and cust_plan is not None:
-        layers_manifest = {
-            layer_id: {
+        layers_manifest = {}
+        for layer_id, layer_info in cust_plan["layers"].items():
+            layer_obj = {
                 "id": layer_info["id"],
                 "label": layer_info["label"],
                 "path": layer_info["path"],
                 "mesh_count": len(layer_info["meshes"]),
                 "views": layer_views_manifest.get(layer_id, {}),
             }
-            for layer_id, layer_info in cust_plan["layers"].items()
-        }
+            skipped = layer_skipped_manifest.get(layer_id)
+            if skipped:
+                layer_obj["skipped_views"] = skipped
+            layers_manifest[layer_id] = layer_obj
+
         manifest["customization"] = {
             "root_collection": cust_plan["root_name"],
             "depth_encoding": "rgb24_norm",
@@ -315,10 +337,17 @@ def export_aircraft_package(
     has_customization: bool = False,
     customization_collection=None,
     respect_variant_visibility: bool = True,
+    use_webp_base: bool = True,
+    data_map_format: str = "PNG",
+    skip_occluded_views: bool = True,
+    include_thumbnails: bool = True,
 ):
     scene = context.scene
     view_layer = context.view_layer
     wm = getattr(context, "window_manager", None)
+
+    data_ext = ".webp" if data_map_format == "WEBP_LOSSLESS" else ".png"
+    base_ext = ".webp" if use_webp_base else ".png"
 
     if context.active_object and context.active_object.mode != "OBJECT":
         try:
@@ -373,7 +402,6 @@ def export_aircraft_package(
         with RenderStateBackup(
             scene, view_layer, all_meshes, unlock_collections=has_customization
         ) as state:
-            # Compute ONE shared bounding box over base + all customization meshes
             world_pts = _collect_world_points(context, all_meshes)
             pts_min = world_pts.min(axis=0)
             pts_max = world_pts.max(axis=0)
@@ -441,7 +469,6 @@ def export_aircraft_package(
             scene.cycles.device = "GPU" if use_gpu else "CPU"
             scene.cycles.transparent_max_bounces = 16
             scene.cycles.use_adaptive_sampling = False
-            scene.render.image_settings.compression = 15
             scene.render.resolution_x = resolution
             scene.render.resolution_y = resolution
             scene.render.resolution_percentage = 100
@@ -491,16 +518,18 @@ def export_aircraft_package(
                 wm.progress_begin(0, total_steps)
                 progress_started = True
 
-            def advance_progress():
+            def advance_progress(n: int = 1):
                 nonlocal step_idx
-                step_idx += 1
+                step_idx += n
                 if wm is not None:
-                    wm.progress_update(step_idx)
+                    wm.progress_update(min(step_idx, total_steps))
 
             view_manifest = []
             layer_views_manifest = {}
+            layer_skipped_manifest = {}
             file_entries = []
             checksums = {}
+            base_opaque_depths = {}
             orig_filter_type = state.orig_cycles_filter_type
             orig_filter_width = state.orig_cycles_filter_width
 
@@ -510,8 +539,11 @@ def export_aircraft_package(
                     job_set = set(job_meshes)
                     rel_prefix = job["rel_prefix"]
                     shadow_only_set = job["shadow_casters"] - job_set
-                    if not job["is_base"]:
+                    is_base = job["is_base"]
+
+                    if not is_base:
                         layer_views_manifest[job["id"]] = {}
+                        layer_skipped_manifest[job["id"]] = {}
 
                     view_dirs = {}
                     for v in views:
@@ -519,7 +551,69 @@ def export_aircraft_package(
                         os.makedirs(vdir, exist_ok=True)
                         view_dirs[v["id"]] = vdir
 
-                    # --- PASS 1: Transparency-aware UV ST-map lookup ---
+                    active_views = list(views)
+                    depth_entries = {}
+
+                    # --- DEPTH PASS (run FIRST for customization layers to cull empty/occluded views) ---
+                    if include_depth:
+                        state.restore_materials()
+                        state.set_visibility(job_set)
+                        if sun_obj is not None and not sun_obj.hide_render:
+                            sun_obj.hide_render = True
+                        view_layer.material_override = None
+
+                        _assign_object_slot_materials(job_meshes, get_depth_mat)
+                        _configure_exr_settings(scene)
+
+                        kept_views = []
+                        for v in views:
+                            vid = v["id"]
+                            print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Depth pass: {vid}")
+                            cam_t = view_cam_transforms[vid]
+                            _apply_camera(cam_obj, cam_data, cam_t)
+                            c_start, c_end = cam_t[2], cam_t[3]
+
+                            vdir = view_dirs[vid]
+                            depth_exr = os.path.join(vdir, "depth_raw.exr")
+                            depth_abs = os.path.join(vdir, f"depth{data_ext}")
+
+                            scene.render.filepath = depth_exr
+                            bpy.ops.render.render(write_still=True)
+
+                            depth_sha, skip_reason, opaque_arr = analyze_and_pack_depth_exr(
+                                depth_exr,
+                                depth_abs,
+                                c_start,
+                                c_end,
+                                data_format=data_map_format,
+                                scene=scene,
+                                base_opaque_depth=None if is_base else base_opaque_depths.get(vid),
+                                skip_if_empty_or_occluded=(not is_base) and skip_occluded_views,
+                            )
+                            os.remove(depth_exr)
+
+                            if is_base and opaque_arr is not None:
+                                base_opaque_depths[vid] = opaque_arr
+
+                            if skip_reason is not None:
+                                print(f"[3XAMER]   -> Skipping [{job['id']}]/{vid} ({skip_reason})")
+                                layer_skipped_manifest[job["id"]][vid] = skip_reason
+                                # Advance past depth + skipped UV/Base/Cel steps
+                                advance_progress(passes_per_view)
+                                continue
+
+                            depth_rel = f"{rel_prefix}/{vid}/depth{data_ext}"
+                            file_entries.append((depth_rel, depth_abs))
+                            checksums[depth_rel] = depth_sha
+                            depth_entries[vid] = depth_rel
+                            kept_views.append(v)
+                            advance_progress()
+
+                        active_views = kept_views
+                        if not active_views:
+                            continue
+
+                    # --- UV ST-map lookup pass ---
                     state.restore_materials()
                     state.set_visibility(job_set)
                     if sun_obj is not None and not sun_obj.hide_render:
@@ -537,28 +631,38 @@ def export_aircraft_package(
                     )
                     _configure_exr_settings(scene)
 
-                    for v in views:
-                        print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] UV pass: {v['id']}")
-                        _apply_camera(cam_obj, cam_data, view_cam_transforms[v["id"]])
-                        vdir = view_dirs[v["id"]]
+                    uv_entries = {}
+                    for v in active_views:
+                        vid = v["id"]
+                        print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] UV pass: {vid}")
+                        _apply_camera(cam_obj, cam_data, view_cam_transforms[vid])
+                        vdir = view_dirs[vid]
                         temp_exr = os.path.join(vdir, "uv_raw.exr")
-                        uv_hi_abs = os.path.join(vdir, "uv_hi.png")
-                        uv_lo_abs = os.path.join(vdir, "uv_lo.png")
+                        uv_hi_abs = os.path.join(vdir, f"uv_hi{data_ext}")
+                        uv_lo_abs = os.path.join(vdir, f"uv_lo{data_ext}")
 
                         scene.render.filepath = temp_exr
                         bpy.ops.render.render(write_still=True)
-                        hi_sha, lo_sha = pack_exr_to_uv_pngs(temp_exr, uv_hi_abs, uv_lo_abs, wrap_uvs=wrap_uvs)
+                        hi_sha, lo_sha = pack_exr_to_uv_maps(
+                            temp_exr,
+                            uv_hi_abs,
+                            uv_lo_abs,
+                            wrap_uvs=wrap_uvs,
+                            data_format=data_map_format,
+                            scene=scene,
+                        )
                         os.remove(temp_exr)
 
-                        hi_rel = f"{rel_prefix}/{v['id']}/uv_hi.png"
-                        lo_rel = f"{rel_prefix}/{v['id']}/uv_lo.png"
+                        hi_rel = f"{rel_prefix}/{vid}/uv_hi{data_ext}"
+                        lo_rel = f"{rel_prefix}/{vid}/uv_lo{data_ext}"
                         file_entries.append((hi_rel, uv_hi_abs))
                         file_entries.append((lo_rel, uv_lo_abs))
                         checksums[hi_rel] = hi_sha
                         checksums[lo_rel] = lo_sha
+                        uv_entries[vid] = (hi_rel, lo_rel)
                         advance_progress()
 
-                    # --- PASS 2: Unlit original base texture pass ---
+                    # --- Unlit original base texture pass ---
                     state.restore_materials()
                     state.set_visibility(job_set)
                     if sun_obj is not None and not sun_obj.hide_render:
@@ -573,42 +677,54 @@ def export_aircraft_package(
                         base_mats,
                         empty_base_mat,
                     )
-                    _configure_png_settings(
+                    _configure_base_image_settings(
                         scene,
                         samples=max(1, min(shading_samples, 8)),
-                        view_transform="Standard",
                         filter_type=orig_filter_type,
                         filter_width=orig_filter_width,
+                        use_webp_base=use_webp_base,
                     )
 
-                    for v in views:
-                        print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Base pass: {v['id']}")
-                        cam_t = view_cam_transforms[v["id"]]
+                    for v in active_views:
+                        vid = v["id"]
+                        print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Base pass: {vid}")
+                        cam_t = view_cam_transforms[vid]
                         _apply_camera(cam_obj, cam_data, cam_t)
                         ortho_scale = cam_t[1]
 
-                        base_abs = os.path.join(view_dirs[v["id"]], "base.png")
+                        base_abs = os.path.join(view_dirs[vid], f"base{base_ext}")
                         scene.render.filepath = base_abs
                         bpy.ops.render.render(write_still=True)
 
-                        base_rel = f"{rel_prefix}/{v['id']}/base.png"
+                        base_rel = f"{rel_prefix}/{vid}/base{base_ext}"
                         file_entries.append((base_rel, base_abs))
                         checksums[base_rel] = sha256_file(base_abs)
 
+                        hi_rel, lo_rel = uv_entries[vid]
                         entry = {
-                            "uv_hi": f"{rel_prefix}/{v['id']}/uv_hi.png",
-                            "uv_lo": f"{rel_prefix}/{v['id']}/uv_lo.png",
+                            "uv_hi": hi_rel,
+                            "uv_lo": lo_rel,
                             "base": base_rel,
                         }
                         if include_shading_pass:
-                            entry["shading"] = f"{rel_prefix}/{v['id']}/shading.png"
+                            entry["shading"] = f"{rel_prefix}/{vid}/shading{data_ext}"
                         if include_depth:
-                            entry["depth"] = f"{rel_prefix}/{v['id']}/depth.png"
+                            entry["depth"] = depth_entries[vid]
 
-                        if job["is_base"]:
+                        if is_base and include_thumbnails:
+                            thumb_abs = os.path.join(view_dirs[vid], "thumb.webp")
+                            thumb_sha = save_thumbnail_webp(
+                                base_abs, thumb_abs, max_dim=640, quality=82, scene=scene
+                            )
+                            thumb_rel = f"{rel_prefix}/{vid}/thumb.webp"
+                            file_entries.append((thumb_rel, thumb_abs))
+                            checksums[thumb_rel] = thumb_sha
+                            entry["thumb"] = thumb_rel
+
+                        if is_base:
                             view_manifest.append(
                                 {
-                                    "id": v["id"],
+                                    "id": vid,
                                     "label": v["label"],
                                     "category": v["category"],
                                     "ortho_scale": round(ortho_scale, 4),
@@ -616,11 +732,11 @@ def export_aircraft_package(
                                 }
                             )
                         else:
-                            layer_views_manifest[job["id"]][v["id"]] = entry
+                            layer_views_manifest[job["id"]][vid] = entry
 
                         advance_progress()
 
-                    # --- PASS 3 (optional): Transparency-aware direct-sun cel pass ---
+                    # --- Optional transparency-aware direct-sun cel pass ---
                     if include_shading_pass and sun_obj is not None:
                         state.restore_materials()
                         state.set_visibility(job_set, shadow_only_set)
@@ -629,17 +745,17 @@ def export_aircraft_package(
                         if sun_obj.hide_render:
                             sun_obj.hide_render = False
                         view_layer.material_override = None
-                        _configure_png_settings(
+                        _configure_exr_settings(
                             scene,
                             samples=shading_samples,
-                            view_transform="Raw",
                             filter_type=orig_filter_type,
                             filter_width=orig_filter_width,
                         )
 
-                        for v in views:
-                            print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Cel pass: {v['id']}")
-                            _apply_camera(cam_obj, cam_data, view_cam_transforms[v["id"]])
+                        for v in active_views:
+                            vid = v["id"]
+                            print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Cel pass: {vid}")
+                            _apply_camera(cam_obj, cam_data, view_cam_transforms[vid])
 
                             horiz_cam = Vector((v["dir"].x, v["dir"].y, 0.0))
                             if horiz_cam.length < 1e-4:
@@ -650,44 +766,19 @@ def export_aircraft_package(
                             sun_dir_to_sun = (up * 0.87 + horiz_cam * 0.46 + cam_right * 0.16).normalized()
                             sun_obj.matrix_world = _look_at_matrix(sun_dir_to_sun, up)
 
-                            shading_abs = os.path.join(view_dirs[v["id"]], "shading.png")
-                            scene.render.filepath = shading_abs
+                            vdir = view_dirs[vid]
+                            shading_exr = os.path.join(vdir, "shading_raw.exr")
+                            shading_abs = os.path.join(vdir, f"shading{data_ext}")
+                            scene.render.filepath = shading_exr
                             bpy.ops.render.render(write_still=True)
+                            shading_sha = pack_exr_to_shading_map(
+                                shading_exr, shading_abs, data_format=data_map_format, scene=scene
+                            )
+                            os.remove(shading_exr)
 
-                            shading_rel = f"{rel_prefix}/{v['id']}/shading.png"
+                            shading_rel = f"{rel_prefix}/{vid}/shading{data_ext}"
                             file_entries.append((shading_rel, shading_abs))
-                            checksums[shading_rel] = sha256_file(shading_abs)
-                            advance_progress()
-
-                    # --- PASS 4 (customization only): 24-bit linear orthographic depth pass ---
-                    if include_depth:
-                        state.restore_materials()
-                        state.set_visibility(job_set)
-                        if sun_obj is not None and not sun_obj.hide_render:
-                            sun_obj.hide_render = True
-                        view_layer.material_override = None
-
-                        _assign_object_slot_materials(job_meshes, get_depth_mat)
-                        _configure_exr_settings(scene)
-
-                        for v in views:
-                            print(f"[3XAMER] ({step_idx + 1}/{total_steps}) [{job['id']}] Depth pass: {v['id']}")
-                            cam_t = view_cam_transforms[v["id"]]
-                            _apply_camera(cam_obj, cam_data, cam_t)
-                            c_start, c_end = cam_t[2], cam_t[3]
-
-                            vdir = view_dirs[v["id"]]
-                            depth_exr = os.path.join(vdir, "depth_raw.exr")
-                            depth_abs = os.path.join(vdir, "depth.png")
-
-                            scene.render.filepath = depth_exr
-                            bpy.ops.render.render(write_still=True)
-                            depth_sha = pack_exr_to_depth_png(depth_exr, depth_abs, c_start, c_end)
-                            os.remove(depth_exr)
-
-                            depth_rel = f"{rel_prefix}/{v['id']}/depth.png"
-                            file_entries.append((depth_rel, depth_abs))
-                            checksums[depth_rel] = depth_sha
+                            checksums[shading_rel] = shading_sha
                             advance_progress()
 
                 manifest = _build_manifest(
@@ -702,6 +793,7 @@ def export_aircraft_package(
                     livery_groups=livery_groups,
                     view_manifest=view_manifest,
                     layer_views_manifest=layer_views_manifest,
+                    layer_skipped_manifest=layer_skipped_manifest,
                     checksums=checksums,
                     cust_plan=cust_plan,
                 )

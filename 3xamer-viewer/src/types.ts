@@ -21,6 +21,7 @@ export interface ViewDef {
   shading?: string;
   base?: string;
   depth?: string;
+  thumb?: string;
 }
 
 export interface CustomizationLayerViewDef {
@@ -37,6 +38,7 @@ export interface CustomizationLayerDef {
   path: string;
   mesh_count: number;
   views: Record<string, CustomizationLayerViewDef>;
+  skipped_views?: Record<string, string>;
 }
 
 export interface CustomizationNodeDef {

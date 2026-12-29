@@ -210,6 +210,9 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
     } else {
       allHaveDepth = false;
     }
+    if (typeof v.thumb === "string") {
+      requiredPaths.add(v.thumb);
+    }
   }
 
   const missingViews = EXPECTED_VIEW_IDS.filter((id) => !presentViewIds.has(id));
@@ -233,26 +236,25 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
       if (!isObject(layerVal) || !isObject(layerVal.views)) {
         throw new Error(`Customization layer "${layerKey}" is malformed in manifest.json.`);
       }
-      for (const expectedId of EXPECTED_VIEW_IDS) {
-        const lv = layerVal.views[expectedId];
+      for (const [viewKey, lv] of Object.entries(layerVal.views)) {
         if (!isObject(lv) || typeof lv.uv_hi !== "string" || typeof lv.uv_lo !== "string") {
           throw new Error(
-            `Customization layer "${layerKey}" is missing view "${expectedId}" UV maps.`
+            `Customization layer "${layerKey}" view "${viewKey}" is missing UV maps.`
           );
         }
         if (!isUnlit && typeof lv.shading !== "string") {
           throw new Error(
-            `Customization layer "${layerKey}" view "${expectedId}" is missing its "shading" image path.`
+            `Customization layer "${layerKey}" view "${viewKey}" is missing its "shading" image path.`
           );
         }
         if (typeof lv.base !== "string") {
           throw new Error(
-            `Customization layer "${layerKey}" view "${expectedId}" is missing its "base" image path.`
+            `Customization layer "${layerKey}" view "${viewKey}" is missing its "base" image path.`
           );
         }
         if (typeof lv.depth !== "string") {
           throw new Error(
-            `Customization layer "${layerKey}" view "${expectedId}" is missing its "depth" image path.`
+            `Customization layer "${layerKey}" view "${viewKey}" is missing its "depth" image path.`
           );
         }
       }
@@ -318,7 +320,8 @@ export async function loadAndValidatePackage(file: File): Promise<LoadedPackage>
           fileBlobs.set(path, new Blob([buf], { type: guessMimeType(path) }));
         } else {
           const blob = await entry.async("blob");
-          fileBlobs.set(path, blob);
+          const mime = guessMimeType(path);
+          fileBlobs.set(path, blob.type ? blob : new Blob([blob], { type: mime }));
         }
       }
     })

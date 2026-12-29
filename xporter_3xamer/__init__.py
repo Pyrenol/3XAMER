@@ -1,10 +1,10 @@
 bl_info = {
     "name": "3XAMER Exporter",
     "author": "Saltaire",
-    "version": (2, 0, 0),
+    "version": (2, 1, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > 3XAMER",
-    "description": "Export aircraft meshes to ST-map views with __Group auto-grouping and customization layers",
+    "description": "Export aircraft meshes to ST-map views with WebP, thumbnails, and customization layers",
     "category": "Import-Export",
 }
 
@@ -215,6 +215,30 @@ class XAMER_Props(bpy.types.PropertyGroup):
         name="Use GPU if Configured",
         default=False,
     )
+    use_webp_base: BoolProperty(
+        name="WebP for Base Textures",
+        description="Export base.webp as lossy WebP (q=88) to shrink ZIP size",
+        default=True,
+    )
+    data_map_format: EnumProperty(
+        name="Data Map Format",
+        description="Lossless format for uv_hi, uv_lo, depth, and shading maps",
+        items=[
+            ("PNG", "PNG (Safe Default)", "Adaptive lossless PNG via custom writer"),
+            ("WEBP_LOSSLESS", "WebP Lossless (q=100)", "Smaller ZIP via Blender native lossless WebP"),
+        ],
+        default="PNG",
+    )
+    skip_occluded_views: BoolProperty(
+        name="Skip Empty/Occluded Layers",
+        description="Omit customization layer views that are empty or fully hidden behind the opaque base aircraft",
+        default=True,
+    )
+    include_thumbnails: BoolProperty(
+        name="Include 640px Thumbnails",
+        description="Export lightweight base thumb.webp previews for each of the 10 views",
+        default=True,
+    )
 
 
 class XAMER_OT_export(bpy.types.Operator):
@@ -241,6 +265,10 @@ class XAMER_OT_export(bpy.types.Operator):
                 has_customization=props.has_customization,
                 customization_collection=props.customization_collection,
                 respect_variant_visibility=props.respect_variant_visibility,
+                use_webp_base=props.use_webp_base,
+                data_map_format=props.data_map_format,
+                skip_occluded_views=props.skip_occluded_views,
+                include_thumbnails=props.include_thumbnails,
             )
         except Exception as exc:
             traceback.print_exc()
@@ -289,6 +317,15 @@ class XAMER_PT_panel(bpy.types.Panel):
         col.prop(props, "shading_samples")
         col.prop(props, "wrap_uvs")
         col.prop(props, "use_gpu")
+
+        # Optimization section
+        layout.separator()
+        opt_box = layout.box()
+        opt_box.label(text="Packaging & Size", icon="PACKAGE")
+        opt_box.prop(props, "use_webp_base")
+        opt_box.prop(props, "data_map_format")
+        opt_box.prop(props, "include_thumbnails")
+        opt_box.prop(props, "skip_occluded_views")
 
         # Customization section
         resolved_cust = scene_scan.resolve_customization_collection(props.customization_collection)

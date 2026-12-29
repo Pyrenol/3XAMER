@@ -1,6 +1,7 @@
 import bpy
 import numpy as np
 
+from .common import sha256_file
 from .png_writer import save_rgba8_png
 
 
@@ -15,13 +16,119 @@ def _load_exr_top_down(exr_path: str) -> np.ndarray:
     return buf.reshape((h, w, 4))[::-1, :, :]
 
 
-def pack_exr_to_uv_pngs(
-    exr_path: str, uv_hi_path: str, uv_lo_path: str, wrap_uvs: bool = True
-) -> tuple[str, str]:
-    """Pack float32 EXR UV+sheet_id pass into split 16-bit hi/lo RGBA8 PNGs.
+def _save_rgba8_webp_native(
+    filepath: str,
+    rgba_uint8_top_down: np.ndarray,
+    quality: int = 100,
+    scene=None,
+) -> str:
+    """Write an 8-bit RGBA WebP using Blender's native encoder (quality=100 is lossless)."""
+    if scene is None:
+        scene = bpy.context.scene
 
-    Returns (uv_hi_sha256, uv_lo_sha256).
-    """
+    h, w, _ = rgba_uint8_top_down.shape
+    img = bpy.data.images.new("_3XAMERTemp_WebP", width=w, height=h, alpha=True, float_buffer=False)
+    img.colorspace_settings.name = "Non-Color"
+
+    # Flip back to Blender bottom-up float32 [0, 1]
+    bottom_up = np.ascontiguousarray(rgba_uint8_top_down[::-1, :, :]).astype(np.float32) / 255.0
+    img.pixels.foreach_set(bottom_up.ravel())
+
+    img_s = scene.render.image_settings
+    orig_format = img_s.file_format
+    orig_mode = img_s.color_mode
+    orig_quality = img_s.quality
+    orig_vt = scene.view_settings.view_transform
+    orig_look = scene.view_settings.look
+    orig_exp = scene.view_settings.exposure
+    orig_gam = scene.view_settings.gamma
+    orig_dither = scene.render.dither_intensity
+
+    try:
+        img_s.file_format = "WEBP"
+        img_s.color_mode = "RGBA"
+        img_s.quality = quality
+        scene.view_settings.view_transform = "Raw"
+        scene.view_settings.look = "None"
+        scene.view_settings.exposure = 0.0
+        scene.view_settings.gamma = 1.0
+        scene.render.dither_intensity = 0.0
+        img.save_render(filepath=filepath, scene=scene)
+    finally:
+        img_s.file_format = orig_format
+        img_s.color_mode = orig_mode
+        img_s.quality = orig_quality
+        scene.view_settings.view_transform = orig_vt
+        scene.view_settings.look = orig_look
+        scene.view_settings.exposure = orig_exp
+        scene.view_settings.gamma = orig_gam
+        scene.render.dither_intensity = orig_dither
+        bpy.data.images.remove(img)
+
+    return sha256_file(filepath)
+
+
+def _write_data_rgba8(
+    filepath: str,
+    rgba_uint8_top_down: np.ndarray,
+    data_format: str = "PNG",
+    scene=None,
+) -> str:
+    if data_format == "WEBP_LOSSLESS":
+        return _save_rgba8_webp_native(filepath, rgba_uint8_top_down, quality=100, scene=scene)
+    return save_rgba8_png(filepath, rgba_uint8_top_down)
+
+
+def save_thumbnail_webp(
+    src_image_path: str,
+    thumb_path: str,
+    max_dim: int = 640,
+    quality: int = 82,
+    scene=None,
+) -> str:
+    """Downscale a rendered base image and save as lossy WebP thumbnail."""
+    if scene is None:
+        scene = bpy.context.scene
+
+    img = bpy.data.images.load(src_image_path, check_existing=False)
+    img_s = scene.render.image_settings
+    orig_format = img_s.file_format
+    orig_mode = img_s.color_mode
+    orig_quality = img_s.quality
+    orig_vt = scene.view_settings.view_transform
+
+    try:
+        w, h = img.size[0], img.size[1]
+        scale = min(1.0, float(max_dim) / max(w, h, 1))
+        tw = max(1, int(round(w * scale)))
+        th = max(1, int(round(h * scale)))
+        if tw != w or th != h:
+            img.scale(tw, th)
+
+        img_s.file_format = "WEBP"
+        img_s.color_mode = "RGBA"
+        img_s.quality = quality
+        scene.view_settings.view_transform = "Standard"
+        img.save_render(filepath=thumb_path, scene=scene)
+    finally:
+        img_s.file_format = orig_format
+        img_s.color_mode = orig_mode
+        img_s.quality = orig_quality
+        scene.view_settings.view_transform = orig_vt
+        bpy.data.images.remove(img)
+
+    return sha256_file(thumb_path)
+
+
+def pack_exr_to_uv_maps(
+    exr_path: str,
+    uv_hi_path: str,
+    uv_lo_path: str,
+    wrap_uvs: bool = True,
+    data_format: str = "PNG",
+    scene=None,
+) -> tuple[str, str]:
+    """Pack float32 EXR UV+sheet_id pass into split 16-bit hi/lo RGBA8 maps."""
     rgba = _load_exr_top_down(exr_path)
     h, w, _ = rgba.shape
 
@@ -38,7 +145,6 @@ def pack_exr_to_uv_pngs(
         if not np.any(mask):
             continue
 
-        # Mask first so transparent background pixels skip float32 math
         u_raw = strip[:, :, 0][mask]
         v_raw = strip[:, :, 1][mask]
         sid_raw = strip[:, :, 2][mask]
@@ -73,25 +179,82 @@ def pack_exr_to_uv_pngs(
         lo_strip[mask, 2] = 255
 
     del rgba
-    hi_sha = save_rgba8_png(uv_hi_path, uv_hi)
+    hi_sha = _write_data_rgba8(uv_hi_path, uv_hi, data_format=data_format, scene=scene)
     del uv_hi
-    lo_sha = save_rgba8_png(uv_lo_path, uv_lo)
+    lo_sha = _write_data_rgba8(uv_lo_path, uv_lo, data_format=data_format, scene=scene)
     del uv_lo
     return hi_sha, lo_sha
 
 
-def pack_exr_to_depth_png(
-    exr_path: str, depth_path: str, clip_start: float, clip_end: float
+def pack_exr_to_shading_map(
+    exr_path: str,
+    shading_path: str,
+    data_format: str = "PNG",
+    scene=None,
 ) -> str:
+    """Pack linear Raw float32 shading EXR into lossless 8-bit PNG or WebP."""
+    rgba = _load_exr_top_down(exr_path)
+    a = np.clip(rgba[:, :, 3], 0.0, 1.0)
+    a_u8 = np.rint(a * 255.0).astype(np.uint8)
+
+    out = np.zeros(rgba.shape, dtype=np.uint8)
+    out[:, :, 3] = a_u8
+
+    mask = a_u8 > 0
+    if np.any(mask):
+        straight_rgb = rgba[mask, :3] / a[mask, None]
+        out[mask, :3] = np.rint(np.clip(straight_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+    del rgba
+    return _write_data_rgba8(shading_path, out, data_format=data_format, scene=scene)
+
+
+def analyze_and_pack_depth_exr(
+    exr_path: str,
+    depth_path: str,
+    clip_start: float,
+    clip_end: float,
+    data_format: str = "PNG",
+    scene=None,
+    base_opaque_depth: np.ndarray | None = None,
+    skip_if_empty_or_occluded: bool = False,
+    depth_eps: int = 2,
+) -> tuple[str | None, str | None, np.ndarray | None]:
     """Pack linear ortho View Z Depth into 24-bit big-endian RGB (A=255 hit, A=0 sky).
 
-    Returns depth_sha256.
+    Returns (sha256_or_None, skip_reason_or_None, opaque_depth_u32_if_base).
+    When skip_if_empty_or_occluded is True, skips writing if the layer has no visible
+    pixels or every visible pixel is behind base_opaque_depth.
     """
     rgba = _load_exr_top_down(exr_path)
     h, w, _ = rgba.shape
+    alpha = rgba[:, :, 3]
+
+    if skip_if_empty_or_occluded:
+        any_mask = alpha > 0.005
+        if not np.any(any_mask):
+            del rgba
+            return None, "empty", None
+
+        depth_span = max(float(clip_end - clip_start), 1e-6)
+        if base_opaque_depth is not None:
+            z_hit = rgba[:, :, 0][any_mask]
+            d_norm = np.clip((z_hit - clip_start) / depth_span, 0.0, 1.0)
+            d24_hit = np.rint(d_norm * 16777215.0).astype(np.uint32)
+            base_d = base_opaque_depth[any_mask]
+            # Occluded only if base is opaque (not 0xFFFFFFFF) AND strictly in front
+            occluded = (base_d != 0xFFFFFFFF) & (base_d + depth_eps < d24_hit)
+            if bool(np.all(occluded)):
+                del rgba
+                return None, "occluded", None
 
     depth_rgba = np.zeros((h, w, 4), dtype=np.uint8)
     depth_rgba[:, :, :3] = 255
+    opaque_out = (
+        np.full((h, w), 0xFFFFFFFF, dtype=np.uint32)
+        if base_opaque_depth is None and not skip_if_empty_or_occluded
+        else None
+    )
 
     depth_span = max(float(clip_end - clip_start), 1e-6)
     chunk_rows = 512
@@ -112,5 +275,14 @@ def pack_exr_to_depth_png(
         out_strip[mask, 2] = (d24 & 0xFF).astype(np.uint8)
         out_strip[mask, 3] = 255
 
+        if opaque_out is not None:
+            opaque_mask = strip[:, :, 3] >= 0.98
+            if np.any(opaque_mask):
+                z_op = strip[:, :, 0][opaque_mask]
+                d_op = np.clip((z_op - clip_start) / depth_span, 0.0, 1.0)
+                opaque_out[y0:y1][opaque_mask] = np.rint(d_op * 16777215.0).astype(np.uint32)
+
     del rgba
-    return save_rgba8_png(depth_path, depth_rgba)
+    sha = _write_data_rgba8(depth_path, depth_rgba, data_format=data_format, scene=scene)
+    del depth_rgba
+    return sha, None, opaque_out
