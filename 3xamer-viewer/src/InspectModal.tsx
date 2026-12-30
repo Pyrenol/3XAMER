@@ -353,7 +353,12 @@ export default function InspectModal({
           </span>
           <span className="pill">{Math.round(zoom * 100)}%</span>
           {highlightLabel && <span className="pill highlight">Highlighting: {highlightLabel}</span>}
-          {rendering && <span className="pill warn">Rendering…</span>}
+          {rendering && (
+            <span className="pill warn pill-busy">
+              <span className="spinner sm" aria-hidden="true" />
+              Rendering…
+            </span>
+          )}
         </div>
 
         <div className="modal-controls">
@@ -435,13 +440,29 @@ export default function InspectModal({
 
       <div
         ref={stageRef}
-        className={`modal-stage checker ${previewBg === "light" ? "checker-light" : ""}`}
+        className={`modal-stage checker ${previewBg === "light" ? "checker-light" : ""} ${
+          rendering ? "is-rendering" : ""
+        }`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
         {err && <div className="error-banner floating">{err}</div>}
+        {rendering && (
+          <div className="modal-loading-overlay" role="status" aria-live="polite">
+            <div className="modal-loading-card">
+              <span className="spinner xl" aria-hidden="true" />
+              <div className="modal-loading-text">
+                <strong>Rendering view…</strong>
+                <span>
+                  {renderedW} × {renderedH}
+                  {isClamped ? " (clamped)" : ""}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
         <canvas
           ref={canvasRef}
           style={{

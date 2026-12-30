@@ -43,6 +43,7 @@ const THUMB_MAX_DIM = 640;
 // Bump to 2048 if you want sharper overview side cards on high-DPI monitors.
 const HERO_WIDE_MAX_DIM = 1600;
 const LIVERY_BLEND: LiveryBlend = "replace";
+const VIEWER_VERSION = "2.0";
 
 const HERO_VIEW_ORDER = ["left", "top", "right", "bottom"] as const;
 const STRIP_VIEW_ORDER = [
@@ -58,6 +59,10 @@ type HighlightTarget =
   | { type: "sheet"; id: number; label: string }
   | { type: "group"; id: string; label: string }
   | null;
+
+function stripViewSuffix(label: string): string {
+  return label.replace(/\s*\((?:ortho|iso)\)\s*$/i, "").trim();
+}
 
 function nextGroupId(existing: LiveryGroupDef[]): string {
   const taken = new Set(existing.map((g) => g.id));
@@ -94,8 +99,16 @@ export default function App() {
   const [configDirty, setConfigDirty] = useState(false);
   const [highlightTarget, setHighlightTarget] = useState<HighlightTarget>(null);
   const [showUnassigned, setShowUnassigned] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [configTab, setConfigTab] = useState<"groups" | "assign">("groups");
+  const [expandedConfigGroups, setExpandedConfigGroups] = useState<Record<string, boolean>>({});
+  const [assignQuery, setAssignQuery] = useState("");
+  const [assignFilter, setAssignFilter] = useState<string>("all");
+  const [selectedSheetIds, setSelectedSheetIds] = useState<Set<number>>(() => new Set());
+  const [bulkTargetGroupId, setBulkTargetGroupId] = useState("");
 
   const [readyViews, setReadyViews] = useState<Record<string, boolean>>({});
+  const [renderingViews, setRenderingViews] = useState<Record<string, boolean>>({});
   const [mode, setMode] = useState<RenderMode>("flat");
   const [baseFallback, setBaseFallback] = useState<BaseFallback>("base");
   const [liveryVersion, setLiveryVersion] = useState(0);
@@ -216,6 +229,24 @@ export default function App() {
     if (!pkg) return [];
     return pkg.manifest.uv_sheets.filter((s) => !sheetToGroup.has(s.sheet_id));
   }, [pkg, sheetToGroup]);
+
+  const filteredSheets = useMemo(() => {
+    if (!pkg) return [];
+    const q = assignQuery.trim().toLowerCase();
+    return pkg.manifest.uv_sheets.filter((s) => {
+      const grp = sheetToGroup.get(s.sheet_id);
+      if (assignFilter === "unassigned" && grp) return false;
+      if (assignFilter !== "all" && assignFilter !== "unassigned" && grp?.id !== assignFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        String(s.sheet_id).includes(q) ||
+        (grp?.label.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [pkg, sheetToGroup, assignQuery, assignFilter]);
 
   const highlightSheetIds = useMemo<number[] | undefined>(() => {
     if (appMode !== "config" || !highlightTarget) return undefined;
@@ -366,6 +397,26 @@ export default function App() {
     const heroCap = Math.min(maxTexSize, HERO_WIDE_MAX_DIM);
     const hlKey = highlightSheetIds ? [...highlightSheetIds].sort((a, b) => a - b).join(",") : "";
 
+    // Mark all views whose signature changed as rendering right away
+    const pending: Record<string, boolean> = {};
+    for (const view of orderedViews.all) {
+      const viewRes = getViewResolution(pkg.manifest, view);
+      const isHeroWide = view.id === "left" || view.id === "right";
+      const cap = isHeroWide ? heroCap : THUMB_MAX_DIM;
+      const scale = Math.min(1, cap / Math.max(viewRes.width, viewRes.height));
+      const targetW = Math.max(64, Math.round(viewRes.width * scale));
+      const targetH = Math.max(64, Math.round(viewRes.height * scale));
+      const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
+      const viewSourcesKey = sources.map((s) => s.key).join("|");
+      const sig = `${pkgVersion}|${targetW}x${targetH}|${mode}|${effectiveBaseFallback}|${shadingModel}|${liveryVersion}|${hlKey}|${viewSourcesKey}`;
+      if (lastViewSigRef.current.get(view.id) !== sig) {
+        pending[view.id] = true;
+      }
+    }
+    if (Object.keys(pending).length > 0) {
+      setRenderingViews(pending);
+    }
+
     (async () => {
       const tGrid = performance.now();
       let renderedAny = false;
@@ -430,6 +481,12 @@ export default function App() {
           lastViewSigRef.current.set(view.id, sig);
           if (!cancelled) {
             setReadyViews((prev) => (prev[view.id] ? prev : { ...prev, [view.id]: true }));
+            setRenderingViews((prev) => {
+              if (!prev[view.id]) return prev;
+              const copy = { ...prev };
+              delete copy[view.id];
+              return copy;
+            });
           }
         }
         if (!cancelled && renderedAny) {
@@ -438,7 +495,10 @@ export default function App() {
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       } finally {
-        if (!cancelled && renderedAny) setBusyText(null);
+        if (!cancelled) {
+          setRenderingViews({});
+          if (renderedAny) setBusyText(null);
+        }
       }
     })();
 
@@ -482,9 +542,17 @@ export default function App() {
       cropBoundsRef.current.clear();
       lastViewSigRef.current.clear();
       setReadyViews({});
+      setRenderingViews({});
       setLoadedSheets({});
       setLoadedGroups({});
       setHighlightTarget(null);
+      setExpandedGroups({});
+      setExpandedConfigGroups({});
+      setConfigTab("groups");
+      setAssignQuery("");
+      setAssignFilter("all");
+      setSelectedSheetIds(new Set());
+      setBulkTargetGroupId("");
       setActiveView(null);
       setSelectedViewId(
         validated.manifest.views.find((v) => v.id === "left")?.id ??
@@ -653,6 +721,60 @@ export default function App() {
     setConfigDirty(true);
   };
 
+  const handleBulkAssignSheets = (targetGroupId: string) => {
+    if (selectedSheetIds.size === 0) return;
+    const ids = Array.from(selectedSheetIds);
+    const idSet = new Set(ids);
+    const hadLoadedLivery = ids.some((id) => id in loadedSheets);
+    if (hadLoadedLivery) {
+      compositorRef.current?.clearLiverySheets(ids);
+      setLoadedSheets((prev) => {
+        const copy = { ...prev };
+        for (const id of ids) delete copy[id];
+        return copy;
+      });
+    }
+    setLiveryGroups((prev) =>
+      prev.map((g) => {
+        const without = g.sheet_ids.filter((id) => !idSet.has(id));
+        if (g.id === targetGroupId) {
+          return {
+            ...g,
+            sheet_ids: Array.from(new Set([...without, ...ids])).sort((a, b) => a - b),
+          };
+        }
+        return { ...g, sheet_ids: without };
+      })
+    );
+    setSelectedSheetIds(new Set());
+    if (hadLoadedLivery) setLiveryVersion((v) => v + 1);
+    setConfigDirty(true);
+  };
+
+  const toggleSheetSelected = (sheetId: number) => {
+    setSelectedSheetIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sheetId)) next.delete(sheetId);
+      else next.add(sheetId);
+      return next;
+    });
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    const visibleIds = filteredSheets.map((s) => s.sheet_id);
+    const allSelected =
+      visibleIds.length > 0 && visibleIds.every((id) => selectedSheetIds.has(id));
+    setSelectedSheetIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const id of visibleIds) next.delete(id);
+      } else {
+        for (const id of visibleIds) next.add(id);
+      }
+      return next;
+    });
+  };
+
   const buildUpdatedManifest = (): AircraftManifest => {
     if (!pkg) throw new Error("No package loaded.");
     return {
@@ -776,7 +898,7 @@ export default function App() {
         key={node.id}
         className={`cust-tree-node ${depth === 0 ? "is-root" : "is-child"}`}
       >
-        <div className="cust-head">
+        <div className={`cust-head ${depth === 0 ? "is-root-head" : "is-child-head"}`}>
           <span className="cust-label">
             <span className="cust-chevron" aria-hidden="true">▾</span>
             {node.label}
@@ -825,6 +947,7 @@ export default function App() {
 
   const renderPreviewCard = (view: ViewDef, variant: "hero-wide" | "hero-side" | "strip") => {
     const isSelected = selectedViewId === view.id;
+    const isRendering = Boolean(renderingViews[view.id]) || !readyViews[view.id];
     return (
       <div
         key={view.id}
@@ -846,24 +969,30 @@ export default function App() {
           }}
           title="Click or press Enter to inspect at full resolution"
         >
-          <div className={`preview-img checker ${previewBg === "light" ? "checker-light" : ""}`}>
+          <div
+            className={`preview-img checker ${previewBg === "light" ? "checker-light" : ""} ${
+              isRendering ? "is-rendering" : ""
+            }`}
+          >
             <canvas
               ref={(el) => {
                 cardCanvasRefs.current[view.id] = el;
               }}
               style={{ display: readyViews[view.id] ? "block" : "none" }}
             />
-            {!readyViews[view.id] &&
-              (thumbUrls[view.id] ? (
-                <img src={thumbUrls[view.id]} alt={view.label} />
-              ) : (
-                <span className="placeholder">Rendering…</span>
-              ))}
+            {!readyViews[view.id] && thumbUrls[view.id] && (
+              <img src={thumbUrls[view.id]} alt={view.label} />
+            )}
+            {isRendering && (
+              <div className="preview-loading-overlay" aria-label="Rendering preview">
+                <span className="spinner lg" aria-hidden="true" />
+              </div>
+            )}
           </div>
         </button>
         <div className="preview-label">
           <div className="preview-label-text">
-            <span title={view.label}>{view.label}</span>
+            <span title={view.label}>{stripViewSuffix(view.label)}</span>
             <span className="tag">{view.category}</span>
           </div>
           <button
@@ -905,6 +1034,7 @@ export default function App() {
               alt="3XAMER Viewer — WebGL2 ST-map viewer for SALTAIRE"
               className="nav-logo"
             />
+            <span className="version-badge">v{VIEWER_VERSION}</span>
           </div>
           {pkg && (
             <div className="segmented mode-switch">
@@ -927,56 +1057,65 @@ export default function App() {
         <div className="topbar-actions">
           {pkg && (
             <>
-              <div className="segmented">
-                {MODE_OPTIONS.map((m) => {
-                  const unavailable =
-                    shadingModel === "unlit" && (m.id === "cel" || m.id === "smooth");
-                  return (
-                    <button
-                      key={m.id}
-                      className={mode === m.id ? "active" : ""}
-                      disabled={unavailable}
-                      title={
-                        unavailable
-                          ? "Re-export with Include Cel Shading Pass enabled to use shadows"
-                          : undefined
-                      }
-                      onClick={() => setMode(m.id)}
-                    >
-                      {m.label}
-                    </button>
-                  );
-                })}
+              <div className="control-group">
+                <span className="control-label">View Mode</span>
+                <div className="segmented">
+                  {MODE_OPTIONS.map((m) => {
+                    const unavailable =
+                      shadingModel === "unlit" && (m.id === "cel" || m.id === "smooth");
+                    return (
+                      <button
+                        key={m.id}
+                        className={mode === m.id ? "active" : ""}
+                        disabled={unavailable}
+                        title={
+                          unavailable
+                            ? "Re-export with Include Cel Shading Pass enabled to use shadows"
+                            : undefined
+                        }
+                        onClick={() => setMode(m.id)}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
               {pkg.hasBaseTextures && (
-                <div className="segmented" title="Fallback for unloaded UV slots">
-                  <button
-                    className={baseFallback === "base" ? "active" : ""}
-                    onClick={() => setBaseFallback("base")}
-                  >
-                    Base
-                  </button>
-                  <button
-                    className={baseFallback === "clay" ? "active" : ""}
-                    onClick={() => setBaseFallback("clay")}
-                  >
-                    Clay
-                  </button>
+                <div className="control-group" title="Fallback for unloaded UV slots">
+                  <span className="control-label">Base Paint</span>
+                  <div className="segmented">
+                    <button
+                      className={baseFallback === "base" ? "active" : ""}
+                      onClick={() => setBaseFallback("base")}
+                    >
+                      Base
+                    </button>
+                    <button
+                      className={baseFallback === "clay" ? "active" : ""}
+                      onClick={() => setBaseFallback("clay")}
+                    >
+                      Clay
+                    </button>
+                  </div>
                 </div>
               )}
-              <div className="segmented" title="Preview background backdrop">
-                <button
-                  className={previewBg === "dark" ? "active" : ""}
-                  onClick={() => setPreviewBg("dark")}
-                >
-                  Dark
-                </button>
-                <button
-                  className={previewBg === "light" ? "active" : ""}
-                  onClick={() => setPreviewBg("light")}
-                >
-                  Light
-                </button>
+              <div className="control-group" title="Preview background backdrop">
+                <span className="control-label">Backdrop</span>
+                <div className="segmented">
+                  <button
+                    className={previewBg === "dark" ? "active" : ""}
+                    onClick={() => setPreviewBg("dark")}
+                  >
+                    Dark
+                  </button>
+                  <button
+                    className={previewBg === "light" ? "active" : ""}
+                    onClick={() => setPreviewBg("light")}
+                  >
+                    Light
+                  </button>
+                </div>
               </div>
               <label className="btn">
                 <img src={zipIcon} alt="" className="ui-icon" />
@@ -1025,6 +1164,7 @@ export default function App() {
         >
           <div className={`dropzone ${dragOverZip ? "dragover" : ""}`}>
             <img src={zipIcon} alt="" className="ui-icon lg" />
+            <span className="pill version-pill">Viewer v{VIEWER_VERSION}</span>
             <h2>
               Drop an exported 3XAMER <code>.3xamer</code> or <code>.zip</code> package anywhere
             </h2>
@@ -1045,7 +1185,12 @@ export default function App() {
                 }}
               />
             </label>
-            {busyText && <p className="busy">{busyText}</p>}
+            {busyText && (
+              <p className="busy">
+                <span className="spinner" aria-hidden="true" />
+                <span>{busyText}</span>
+              </p>
+            )}
           </div>
         </div>
       ) : (
@@ -1075,7 +1220,12 @@ export default function App() {
                   <span className="pill warn">Clamped {maxTexSize}px</span>
                 )}
               </div>
-              {busyText && <div className="busy-inline">{busyText}</div>}
+              {busyText && (
+                <div className="busy-inline">
+                  <span className="spinner" aria-hidden="true" />
+                  <span>{busyText}</span>
+                </div>
+              )}
             </div>
 
             {customization && customization.categories.length > 0 && (
@@ -1098,7 +1248,7 @@ export default function App() {
                 <div className="slots-header">
                   <h3>{liveryGroups.length > 0 ? "Livery Groups" : "UV Texture Slots"}</h3>
                   {hasLoadedAnyLivery && (
-                    <button className="btn small" onClick={handleClearAllLiveries}>
+                    <button className="btn small danger" onClick={handleClearAllLiveries}>
                       Reset All
                     </button>
                   )}
@@ -1121,6 +1271,7 @@ export default function App() {
                     {liveryGroups.map((group) => {
                       const fileName = loadedGroups[group.id];
                       const empty = group.sheet_ids.length === 0;
+                      const isExpanded = Boolean(expandedGroups[group.id]);
                       return (
                         <div
                           key={group.id}
@@ -1135,23 +1286,49 @@ export default function App() {
                             if (f) handleLiveryUploadGroup(group, f);
                           }}
                         >
-                          <div className="slot-head">
-                            <span className="slot-id">{group.sheet_ids.length} mat</span>
-                            <strong>{group.label}</strong>
+                          <div className="slot-head-row">
+                            <div className="slot-head">
+                              <span className="slot-id">{group.sheet_ids.length} mat</span>
+                              <strong>{group.label}</strong>
+                            </div>
+                            {!empty && (
+                              <button
+                                type="button"
+                                className="slot-mats-toggle"
+                                aria-expanded={isExpanded}
+                                onClick={() =>
+                                  setExpandedGroups((prev) => ({
+                                    ...prev,
+                                    [group.id]: !prev[group.id],
+                                  }))
+                                }
+                                title={isExpanded ? "Hide materials" : "Show materials"}
+                              >
+                                {isExpanded ? "Hide ▾" : "List ▸"}
+                              </button>
+                            )}
                           </div>
-                          <div className="slot-mats">
-                            {empty
-                              ? "No materials assigned (edit in Config Editor)"
-                              : group.sheet_ids
+                          {empty ? (
+                            <div className="slot-mats">
+                              No materials assigned (edit in Config Editor)
+                            </div>
+                          ) : (
+                            isExpanded && (
+                              <div className="slot-mats">
+                                {group.sheet_ids
                                   .map((id) => sheetNameById.get(id) ?? `#${id}`)
                                   .join(", ")}
-                          </div>
+                              </div>
+                            )
+                          )}
                           <div className="slot-sub">
-                            {fileName
-                              ? fileName
-                              : effectiveBaseFallback === "base"
-                              ? "Using original base texture"
-                              : "Showing neutral clay"}
+                            {fileName ? (
+                              <span className="slot-active-file">{fileName}</span>
+                            ) : effectiveBaseFallback === "base" ? (
+                              "Using original base texture"
+                            ) : (
+                              "Showing neutral clay"
+                            )}
                           </div>
                           <div className="slot-actions">
                             <label className={`btn small ${empty ? "disabled-label" : ""}`}>
@@ -1171,7 +1348,7 @@ export default function App() {
                             </label>
                             {fileName && (
                               <button
-                                className="btn small"
+                                className="btn small danger"
                                 onClick={() => handleClearGroup(group)}
                               >
                                 {effectiveBaseFallback === "base" ? "Reset" : "Clear"}
@@ -1301,129 +1478,174 @@ export default function App() {
                   )}
                 </div>
 
-                {highlightTarget && (
-                  <div className="highlight-banner">
-                    <span>Highlighting: {highlightTarget.label}</span>
-                    <button className="btn small" onClick={() => setHighlightTarget(null)}>
-                      Clear
+                <div className="config-sticky-head">
+                  {highlightTarget && (
+                    <div className="highlight-banner">
+                      <span title={highlightTarget.label}>
+                        Highlighting: {highlightTarget.label}
+                      </span>
+                      <button className="btn small" onClick={() => setHighlightTarget(null)}>
+                        Clear
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="segmented config-tabs full-width" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={configTab === "groups"}
+                      className={configTab === "groups" ? "active" : ""}
+                      onClick={() => setConfigTab("groups")}
+                    >
+                      Groups ({liveryGroups.length})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={configTab === "assign"}
+                      className={configTab === "assign" ? "active" : ""}
+                      onClick={() => setConfigTab("assign")}
+                    >
+                      Assign ({pkg.manifest.uv_sheets.length})
                     </button>
                   </div>
-                )}
-
-                <div className="slots-header">
-                  <h3>Livery Groups ({liveryGroups.length})</h3>
-                </div>
-                <div className="add-group-row">
-                  <input
-                    type="text"
-                    placeholder="e.g. Fuselage 1, Wings…"
-                    value={newGroupName}
-                    onChange={(e) => setNewGroupName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") handleAddGroup();
-                    }}
-                  />
-                  <button className="btn small" onClick={handleAddGroup}>
-                    + Add
-                  </button>
                 </div>
 
-                <div className="group-list">
-                  {liveryGroups.map((group) => {
-                    const isHighlighted =
-                      highlightTarget?.type === "group" && highlightTarget.id === group.id;
-                    return (
-                      <div key={group.id} className="group-card">
-                        <div className="group-card-row">
-                          <input
-                            type="text"
-                            className="group-name-input"
-                            value={group.label}
-                            onChange={(e) => handleRenameGroup(group.id, e.target.value)}
-                          />
-                          <button
-                            className={`btn small ${isHighlighted ? "highlight-active" : ""}`}
-                            disabled={group.sheet_ids.length === 0}
-                            onClick={() =>
-                              setHighlightTarget(
-                                isHighlighted
-                                  ? null
-                                  : { type: "group", id: group.id, label: group.label }
-                              )
-                            }
-                            title="Highlight all materials in this group"
+                {configTab === "groups" ? (
+                  <>
+                    <div className="add-group-row">
+                      <input
+                        type="text"
+                        placeholder="e.g. Fuselage 1, Wings…"
+                        value={newGroupName}
+                        onChange={(e) => setNewGroupName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") handleAddGroup();
+                        }}
+                      />
+                      <button className="btn small add-group-btn" onClick={handleAddGroup}>
+                        + Add
+                      </button>
+                    </div>
+
+                    <div className="group-list">
+                      {liveryGroups.map((group) => {
+                        const isHighlighted =
+                          highlightTarget?.type === "group" && highlightTarget.id === group.id;
+                        const isExpanded = Boolean(expandedConfigGroups[group.id]);
+                        return (
+                          <div
+                            key={group.id}
+                            className={`group-card ${isHighlighted ? "is-highlighted" : ""}`}
                           >
-                            {isHighlighted ? "On" : "Locate"}
-                          </button>
-                          <button
-                            className="btn small"
-                            onClick={() => handleDeleteGroup(group.id)}
-                            title="Delete group"
-                          >
-                            ×
-                          </button>
-                        </div>
-                        <div className="slot-mats">
-                          {group.sheet_ids.length === 0
-                            ? "Empty — assign materials below"
-                            : group.sheet_ids
-                                .map((id) => `#${id} ${sheetNameById.get(id) ?? ""}`)
-                                .join(", ")}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div className="slots-header">
-                  <h3>Assign Materials ({pkg.manifest.uv_sheets.length})</h3>
-                </div>
-                <p className="hint">
-                  Click <strong>Locate</strong> to flash a material on the aircraft, then assign it
-                  to a group.
-                </p>
-
-                <div className="assign-list">
-                  {pkg.manifest.uv_sheets.map((sheet) => {
-                    const assigned = sheetToGroup.get(sheet.sheet_id);
-                    const isHighlighted =
-                      highlightTarget?.type === "sheet" &&
-                      highlightTarget.id === sheet.sheet_id;
-                    return (
-                      <div
-                        key={sheet.sheet_id}
-                        className={`assign-row ${isHighlighted ? "is-highlighted" : ""}`}
-                      >
-                        <div className="assign-top">
-                          <div className="slot-head">
-                            <span className="slot-id">#{sheet.sheet_id}</span>
-                            <strong title={sheet.name}>{sheet.name}</strong>
+                            <div className="group-card-row">
+                              <input
+                                type="text"
+                                className="group-name-input"
+                                value={group.label}
+                                onChange={(e) => handleRenameGroup(group.id, e.target.value)}
+                              />
+                              <button
+                                className={`btn small icon-btn ${
+                                  isHighlighted ? "highlight-active" : ""
+                                }`}
+                                disabled={group.sheet_ids.length === 0}
+                                onClick={() =>
+                                  setHighlightTarget(
+                                    isHighlighted
+                                      ? null
+                                      : { type: "group", id: group.id, label: group.label }
+                                  )
+                                }
+                                title={
+                                  isHighlighted
+                                    ? "Clear highlight"
+                                    : "Locate all materials in this group"
+                                }
+                              >
+                                {isHighlighted ? "On" : "Locate"}
+                              </button>
+                              <button
+                                className="btn small"
+                                onClick={() => handleDeleteGroup(group.id)}
+                                title="Delete group"
+                              >
+                                ×
+                              </button>
+                            </div>
+                            <div className="group-card-meta">
+                              <span className="group-mat-count">
+                                {group.sheet_ids.length} mat
+                                {group.sheet_ids.length === 1 ? "" : "s"}
+                              </span>
+                              {group.sheet_ids.length > 0 ? (
+                                <button
+                                  type="button"
+                                  className="slot-mats-toggle"
+                                  aria-expanded={isExpanded}
+                                  onClick={() =>
+                                    setExpandedConfigGroups((prev) => ({
+                                      ...prev,
+                                      [group.id]: !prev[group.id],
+                                    }))
+                                  }
+                                >
+                                  {isExpanded ? "Hide ▾" : "Show ▸"}
+                                </button>
+                              ) : (
+                                <span className="group-empty-inline">Assign in Assign tab</span>
+                              )}
+                            </div>
+                            {isExpanded && group.sheet_ids.length > 0 && (
+                              <div className="slot-mats">
+                                {group.sheet_ids
+                                  .map((id) => `#${id} ${sheetNameById.get(id) ?? ""}`)
+                                  .join(", ")}
+                              </div>
+                            )}
                           </div>
-                          <button
-                            className={`btn small ${isHighlighted ? "highlight-active" : ""}`}
-                            onClick={() =>
-                              setHighlightTarget(
-                                isHighlighted
-                                  ? null
-                                  : {
-                                      type: "sheet",
-                                      id: sheet.sheet_id,
-                                      label: `#${sheet.sheet_id} ${sheet.name}`,
-                                    }
-                              )
-                            }
-                          >
-                            {isHighlighted ? "On" : "Locate"}
-                          </button>
-                        </div>
-                        <select
-                          className="group-select"
-                          value={assigned?.id ?? ""}
-                          onChange={(e) =>
-                            handleAssignSheetToGroup(sheet.sheet_id, e.target.value)
-                          }
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="assign-toolbar">
+                      <input
+                        type="text"
+                        placeholder="Search materials or #id…"
+                        value={assignQuery}
+                        onChange={(e) => setAssignQuery(e.target.value)}
+                      />
+                      <div className="assign-filter-row">
+                        <button
+                          type="button"
+                          className={`btn small ${assignFilter === "all" ? "primary" : ""}`}
+                          onClick={() => setAssignFilter("all")}
                         >
-                          <option value="">— Unassigned —</option>
+                          All ({pkg.manifest.uv_sheets.length})
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn small ${
+                            assignFilter === "unassigned" ? "primary" : ""
+                          }`}
+                          onClick={() => setAssignFilter("unassigned")}
+                        >
+                          Unassigned ({unassignedSheets.length})
+                        </button>
+                        <select
+                          className="group-select assign-group-filter"
+                          value={
+                            assignFilter === "all" || assignFilter === "unassigned"
+                              ? ""
+                              : assignFilter
+                          }
+                          onChange={(e) => setAssignFilter(e.target.value || "all")}
+                          title="Filter by group"
+                        >
+                          <option value="">Group…</option>
                           {liveryGroups.map((g) => (
                             <option key={g.id} value={g.id}>
                               {g.label}
@@ -1431,11 +1653,131 @@ export default function App() {
                           ))}
                         </select>
                       </div>
-                    );
-                  })}
-                </div>
+                      {filteredSheets.length > 0 && (
+                        <label className="assign-select-all">
+                          <input
+                            type="checkbox"
+                            checked={filteredSheets.every((s) =>
+                              selectedSheetIds.has(s.sheet_id)
+                            )}
+                            onChange={handleToggleSelectAllVisible}
+                          />
+                          <span>
+                            Select visible ({filteredSheets.length})
+                          </span>
+                        </label>
+                      )}
+                    </div>
+
+                    {selectedSheetIds.size > 0 && (
+                      <div className="bulk-assign-bar">
+                        <span>{selectedSheetIds.size} selected</span>
+                        <div className="bulk-assign-controls">
+                          <select
+                            className="group-select"
+                            value={bulkTargetGroupId}
+                            onChange={(e) => setBulkTargetGroupId(e.target.value)}
+                          >
+                            <option value="">— Unassigned —</option>
+                            {liveryGroups.map((g) => (
+                              <option key={g.id} value={g.id}>
+                                {g.label}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="btn small primary"
+                            onClick={() => handleBulkAssignSheets(bulkTargetGroupId)}
+                          >
+                            Move
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="assign-list">
+                      {filteredSheets.length === 0 ? (
+                        <p className="hint">No materials match this filter.</p>
+                      ) : (
+                        filteredSheets.map((sheet) => {
+                          const assigned = sheetToGroup.get(sheet.sheet_id);
+                          const isHighlighted =
+                            highlightTarget?.type === "sheet" &&
+                            highlightTarget.id === sheet.sheet_id;
+                          const isChecked = selectedSheetIds.has(sheet.sheet_id);
+                          return (
+                            <div
+                              key={sheet.sheet_id}
+                              className={`assign-row compact ${
+                                isHighlighted ? "is-highlighted" : ""
+                              } ${isChecked ? "is-selected" : ""}`}
+                            >
+                              <div className="assign-top">
+                                <label className="assign-check" title={`Select #${sheet.sheet_id}`}>
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => toggleSheetSelected(sheet.sheet_id)}
+                                  />
+                                </label>
+                                <div className="slot-head">
+                                  <span className="slot-id">#{sheet.sheet_id}</span>
+                                  <strong title={sheet.name}>{sheet.name}</strong>
+                                </div>
+                                <button
+                                  type="button"
+                                  className={`btn small icon-btn ${
+                                    isHighlighted ? "highlight-active" : ""
+                                  }`}
+                                  title={
+                                    isHighlighted ? "Clear highlight" : "Locate on aircraft"
+                                  }
+                                  aria-label={
+                                    isHighlighted ? "Clear highlight" : "Locate on aircraft"
+                                  }
+                                  onClick={() =>
+                                    setHighlightTarget(
+                                      isHighlighted
+                                        ? null
+                                        : {
+                                            type: "sheet",
+                                            id: sheet.sheet_id,
+                                            label: `#${sheet.sheet_id} ${sheet.name}`,
+                                          }
+                                    )
+                                  }
+                                >
+                                  {isHighlighted ? "●" : "◎"}
+                                </button>
+                              </div>
+                              <select
+                                className="group-select"
+                                value={assigned?.id ?? ""}
+                                onChange={(e) =>
+                                  handleAssignSheetToGroup(sheet.sheet_id, e.target.value)
+                                }
+                              >
+                                <option value="">— Unassigned —</option>
+                                {liveryGroups.map((g) => (
+                                  <option key={g.id} value={g.id}>
+                                    {g.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             )}
+
+            <p className="sidebar-footnote" role="note">
+              For alignment only — seams and artifacts may appear. Check final livery in-game.
+            </p>
           </aside>
 
           <main className="grid-wrap">
