@@ -189,7 +189,7 @@ class XAMER_Props(bpy.types.PropertyGroup):
         subtype="FILE_PATH",
     )
     sheet_grouping: EnumProperty(
-        name="Group Sheets By",
+        name="Group By",
         description="How to split UV sheet IDs for the web Config Editor",
         items=[
             ("MESH", "Mesh Object (Recommended)", "Each eligible mesh object gets its own UV sheet ID"),
@@ -221,7 +221,7 @@ class XAMER_Props(bpy.types.PropertyGroup):
         name="Resolution",
         items=[
             ("2048", "2K (2048 x 2048 budget)", "Fastest bake, crisp alignment checks"),
-            ("4096", "4K (4096 x 4096 budget)", "Default sharpness and speed balance"),
+            ("4096", "4K (4096 x 4096 budget)", "Higher sharpness, longer render time"),
             ("8192", "8K (8192 x 8192 budget)", "Ultra-sharp; uses heavy RAM, disk, and GPU VRAM"),
         ],
         default="2048",
@@ -234,10 +234,10 @@ class XAMER_Props(bpy.types.PropertyGroup):
             ("FIT_MAX_DIM", "Fit Longest Side (Fastest/Smallest)", "Set the longest edge to the preset resolution and crop the short side for faster exports and smaller files"),
             ("SQUARE", "Square 1:1 (Legacy)", "Always render square textures with empty padding"),
         ],
-        default="MATCH_AREA",
+        default="FIT_MAX_DIM",
     )
     forward_axis: EnumProperty(
-        name="Nose Points Toward",
+        name="Nose Axis",
         description="World axis the aircraft nose faces in Blender",
         items=[
             ("-Y", "-Y (Blender Front Default)", "Nose points along -Y"),
@@ -279,13 +279,13 @@ class XAMER_Props(bpy.types.PropertyGroup):
         default=True,
     )
     data_map_format: EnumProperty(
-        name="Data Map Format",
+        name="Data Format",
         description="Lossless format for uv_hi, uv_lo, depth, and shading maps",
         items=[
             ("PNG", "PNG (Safe Default)", "Adaptive lossless PNG via custom writer"),
             ("WEBP_LOSSLESS", "WebP Lossless (q=100)", "Smaller package via Blender native lossless WebP"),
         ],
-        default="PNG",
+        default="WEBP_LOSSLESS",
     )
     skip_occluded_views: BoolProperty(
         name="Skip Empty/Occluded Layers",
@@ -296,6 +296,11 @@ class XAMER_Props(bpy.types.PropertyGroup):
         name="Include 640px Thumbnails",
         description="Export lightweight base thumb.webp previews for each of the 10 views",
         default=True,
+    )
+    show_warnings: BoolProperty(
+        name="Show Warnings",
+        description="Expand or collapse export warnings inside the panel",
+        default=False,
     )
 
 
@@ -428,57 +433,99 @@ class XAMER_PT_panel(bpy.types.Panel):
         status = exporter.get_export_status()
         if status["running"]:
             box = layout.box()
-            pct = int(round((status["step"] / max(1, status["total"])) * 100))
-            box.label(text=f"Exporting… {pct}% ({status['step']}/{status['total']})", icon="RENDER_ANIMATION")
+            total = max(1, status["total"])
+            factor = min(1.0, max(0.0, status["step"] / total))
+            pct = int(round(factor * 100))
+
+            box.label(
+                text=f"Exporting… ({status['step']}/{status['total']})",
+                icon="RENDER_ANIMATION",
+            )
+            if hasattr(box, "progress"):
+                box.progress(factor=factor, type="BAR", text=f"{pct}%")
+            else:
+                box.label(text=f"Progress: {pct}%")
+
             box.label(text=status["label"])
             box.label(text="Avoid editing objects until finished.", icon="INFO")
+
             row = box.row()
             row.enabled = not status["cancelling"]
             row.operator(XAMER_OT_cancel_export.bl_idname, icon="CANCEL")
             return
 
+        layout.use_property_decorate = False
+
+        # Output / Identity
         col = layout.column(align=True)
+        col.use_property_split = True
         col.prop(props, "aircraft_name")
         col.prop(props, "output_path")
 
-        layout.separator()
-        col = layout.column(align=True)
-        col.prop(props, "sheet_grouping")
-        col.prop(props, "auto_group_from_names")
-        col.prop(props, "resolution")
-        col.prop(props, "aspect_mode")
+        # Bake & Framing
+        bake_box = layout.box()
+        bake_box.label(text="Bake & Framing", icon="CAMERA_DATA")
+        fields = bake_box.column(align=True)
+        fields.use_property_split = True
+        fields.prop(props, "sheet_grouping")
+        fields.prop(props, "resolution")
+        fields.prop(props, "aspect_mode")
         if props.resolution == "8192":
-            warn_box = layout.box()
+            warn_box = bake_box.box()
+            warn_box.alert = True
             warn_box.label(text="8K needs several GB free RAM during bake", icon="ERROR")
             warn_box.label(text="Long edge caps at 8192 px for GPU limits.")
-        col.prop(props, "forward_axis")
-        col.prop(props, "margin_percent")
-        col.prop(props, "include_shading_pass")
-        col.prop(props, "shading_samples")
-        col.prop(props, "wrap_uvs")
-        col.prop(props, "use_gpu")
+        fields.prop(props, "forward_axis")
+        fields.prop(props, "margin_percent")
 
-        # Optimization section
-        layout.separator()
+        checks = bake_box.column(align=True)
+        checks.use_property_split = False
+        checks.prop(props, "auto_group_from_names")
+
+        # Render Options
+        render_box = layout.box()
+        render_box.label(text="Render Options", icon="RENDER_STILL")
+        fields = render_box.column(align=True)
+        fields.use_property_split = True
+        fields.prop(props, "shading_samples")
+
+        checks = render_box.column(align=True)
+        checks.use_property_split = False
+        checks.prop(props, "include_shading_pass")
+        checks.prop(props, "wrap_uvs")
+        checks.prop(props, "use_gpu")
+
+        # Packaging & Size
         opt_box = layout.box()
         opt_box.label(text="Packaging & Size", icon="PACKAGE")
-        opt_box.prop(props, "use_webp_base")
-        opt_box.prop(props, "data_map_format")
-        opt_box.prop(props, "include_thumbnails")
-        opt_box.prop(props, "skip_occluded_views")
+        fields = opt_box.column(align=True)
+        fields.use_property_split = True
+        fields.prop(props, "data_map_format")
+
+        checks = opt_box.column(align=True)
+        checks.use_property_split = False
+        checks.prop(props, "use_webp_base")
+        checks.prop(props, "include_thumbnails")
+        checks.prop(props, "skip_occluded_views")
 
         # Customization section
         resolved_cust = scene_scan.resolve_customization_collection(props.customization_collection)
-        layout.separator()
+        cust_missing = props.has_customization and resolved_cust is None
+
         cust_box = layout.box()
-        cust_box.prop(props, "has_customization", icon="OUTLINER_COLLECTION")
+        cust_box.use_property_split = False
+        cust_box.prop(props, "has_customization")
         if props.has_customization:
-            cust_box.prop(props, "customization_collection")
+            field = cust_box.column(align=True)
+            field.use_property_split = True
+            field.prop(props, "customization_collection")
             cust_box.prop(props, "respect_variant_visibility")
             if props.customization_collection is None and resolved_cust is not None:
                 cust_box.label(text=f"Auto-detected: {resolved_cust.name}", icon="INFO")
             elif resolved_cust is None:
-                cust_box.label(text="Select a Customization collection", icon="ERROR")
+                err_row = cust_box.row()
+                err_row.alert = True
+                err_row.label(text="Select a Customization collection", icon="ERROR")
 
         # Live export preview summary
         info = _get_cached_preview_info(context, props, resolved_cust)
@@ -488,51 +535,103 @@ class XAMER_PT_panel(bpy.types.Panel):
         cust_plan = info["cust_plan"]
 
         box = layout.box()
-        label_kind = "Mesh" if props.sheet_grouping == "MESH" else "Material"
+        box.use_property_split = False
+        box.label(text="Export Summary", icon="INFO")
+
+        # 1. Compact stats row
+        stats = box.row(align=True)
+        label_kind = "Mesh" if props.sheet_grouping == "MESH" else "Mat"
+        stats.label(text=f"Base: {info['base_count']}", icon="HIDE_OFF")
+        stats.label(text=f"Sheets ({label_kind}): {len(sheets)}", icon="UV")
+
+        # Estimated total render steps
+        layer_count = (
+            len(cust_plan["layers"])
+            if (props.has_customization and cust_plan is not None and cust_plan["found"])
+            else 0
+        )
+        passes_per_view = 2 + (1 if props.include_shading_pass else 0) + (1 if props.has_customization else 0)
+        est_steps = (1 + layer_count) * 10 * passes_per_view
+        box.label(text=f"Est. Render Steps: {est_steps} ({passes_per_view} passes × 10 views)", icon="RENDER_ANIMATION")
+
+        # 2. Groups / Sheets in a compact 2-column grid
         icon_kind = "MESH_DATA" if props.sheet_grouping == "MESH" else "MATERIAL"
-        box.label(text=f"Base Meshes: {info['base_count']}", icon="HIDE_OFF")
-        box.label(text=f"UV Sheets ({label_kind}): {len(sheets)}", icon="UV")
-
         if props.auto_group_from_names:
-            box.label(
-                text=f"Auto Groups: {len(groups)} | Unassigned: {info['unassigned_count']}",
-                icon="GROUP",
-            )
-            for g in groups[:6]:
-                box.label(text=f"  {g['label']} ({len(g['sheet_ids'])})", icon="OUTLINER_DATA_MESH")
-            if len(groups) > 6:
-                box.label(text=f"  ...and {len(groups) - 6} more group(s)")
-        else:
-            for sheet in sheets[:6]:
-                box.label(text=f"  #{sheet['sheet_id']} {sheet['name']}", icon=icon_kind)
-            if len(sheets) > 6:
-                box.label(text=f"  ...and {len(sheets) - 6} more")
+            sub = box.box()
+            hdr = sub.row(align=True)
+            hdr.label(text=f"Auto Groups: {len(groups)}", icon="GROUP")
+            if info["unassigned_count"] > 0:
+                u_row = hdr.row()
+                u_row.alignment = "RIGHT"
+                u_row.label(text=f"Unassigned: {info['unassigned_count']}")
 
+            if groups:
+                grid = sub.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+                for g in groups[:8]:
+                    grid.label(text=f"{g['label']} ({len(g['sheet_ids'])})", icon="OUTLINER_DATA_MESH")
+                if len(groups) > 8:
+                    sub.label(text=f"...and {len(groups) - 8} more group(s)")
+        else:
+            sub = box.box()
+            grid = sub.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+            for sheet in sheets[:8]:
+                grid.label(text=f"#{sheet['sheet_id']} {sheet['name']}", icon=icon_kind)
+            if len(sheets) > 8:
+                sub.label(text=f"...and {len(sheets) - 8} more")
+
+        # 3. Customization categories in aligned key/value rows
         if props.has_customization and cust_plan is not None and cust_plan["found"]:
-            box.separator()
-            box.label(
-                text=f"Customization: {len(cust_plan['categories'])} cat | {len(cust_plan['layers'])} layers",
+            cust_sum = box.box()
+            cust_sum.label(
+                text=f"Customization: {len(cust_plan['categories'])} cat · {len(cust_plan['layers'])} layers",
                 icon="OUTLINER",
             )
+            col_c = cust_sum.column(align=True)
             for cat in cust_plan["categories"]:
                 opt_labels = []
                 for opt in cat.get("options", []):
                     if opt.get("options"):
-                        sub = "/".join(o["label"] for o in opt["options"])
-                        shared_tag = "+Shared" if opt.get("shared_layer_ids") else ""
-                        opt_labels.append(f"{opt['label']}[{sub}{shared_tag}]")
+                        sub_opts = "/".join(o["label"] for o in opt["options"])
+                        shared_tag = " +Shared" if opt.get("shared_layer_ids") else ""
+                        opt_labels.append(f"{opt['label']} [{sub_opts}{shared_tag}]")
                     elif opt.get("empty"):
-                        opt_labels.append(f"{opt['label']}(empty)")
+                        opt_labels.append(f"{opt['label']} (empty)")
                     else:
                         opt_labels.append(opt["label"])
-                box.label(text=f"  {cat['label']}: {', '.join(opt_labels)}")
+                split = col_c.split(factor=0.34, align=True)
+                split.label(text=f"{cat['label']}:")
+                split.label(text=", ".join(opt_labels))
 
+        # 4. Clean collapsible warnings box
         if warnings:
-            box.label(text=f"{len(warnings)} warning(s) (see console)", icon="ERROR")
+            warn_box = box.box()
+            warn_hdr = warn_box.row(align=True)
+            left = warn_hdr.row(align=True)
+            left.alignment = "LEFT"
+            warn_icon = "TRIA_DOWN" if props.show_warnings else "TRIA_RIGHT"
+            left.prop(
+                props,
+                "show_warnings",
+                text=f"{len(warnings)} Warning(s)",
+                icon=warn_icon,
+                emboss=False,
+            )
+            right = warn_hdr.row(align=True)
+            right.alignment = "RIGHT"
+            right.alert = True
+            right.label(text="", icon="ERROR")
+
+            if props.show_warnings:
+                col_w = warn_box.column(align=True)
+                for w in warnings[:8]:
+                    col_w.label(text=w, icon="DOT")
+                if len(warnings) > 8:
+                    col_w.label(text=f"...and {len(warnings) - 8} more (see console)")
 
         layout.separator()
         row = layout.row()
         row.scale_y = 1.5
+        row.enabled = not cust_missing
         row.operator(XAMER_OT_export.bl_idname, icon="EXPORT")
 
 
