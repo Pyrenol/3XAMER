@@ -6,19 +6,22 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "perf": "npm run build && node scripts/perf-report.mjs"
   },
   "dependencies": {
     "@fontsource/inter": "^6.0.1",
-    "@fontsource/roboto": "^6.0.1",
     "jszip": "^3.10.2",
+    "lru-cache": "^11.6.8",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "twgl.js": "^7.0.7"
   },
   "devDependencies": {
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^4.7.0",
+    "playwright": "^1.66.1",
     "typescript": "^7.1.2",
     "vite": "^6.4.6",
     "vite-plugin-singlefile": "^2.3.4"

@@ -940,3 +940,648 @@ input[type="text"]::placeholder {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* Customization panel (Outliner / Explorer tree) */
+.customization-section {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cust-tree-box {
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cust-chevron {
+  font-size: 10px;
+  color: var(--muted-dim);
+  line-height: 1;
+}
+
+.cust-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cust-tree-node {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cust-tree-node.is-root {
+  padding: 2px 0;
+}
+
+.cust-tree-node.is-child {
+  padding: 6px 0 4px 14px;
+}
+
+/* Vertical trunk line only for nested branches */
+.cust-tree-node.is-child::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.cust-tree-node.is-child:last-child::before {
+  bottom: calc(100% - 14px);
+}
+
+/* Horizontal elbow connector only for nested branches */
+.cust-tree-node.is-child::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 14px;
+  width: 8px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+.cust-tree-children {
+  margin-top: 4px;
+  margin-left: 4px;
+  padding-left: 4px;
+}
+
+.cust-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cust-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.cust-badge {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--highlight);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.cust-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cust-options button {
+  background: var(--surface);
+  color: var(--muted);
+  border-color: var(--border);
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
+.cust-options button:hover:not(:disabled):not(.active) {
+  background: var(--bg);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.cust-options button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.cust-options button.is-empty:not(.active) {
+  border-style: dashed;
+  color: var(--muted-dim);
+}
+
+.cust-branch-dot {
+  margin-left: 4px;
+  opacity: 0.65;
+  font-weight: 700;
+}
+
+.cust-empty-note {
+  font-size: 10px;
+  color: var(--muted-dim);
+  font-style: italic;
+}
+
+/* Viewer version badge (topbar + dropzone) */
+.version-badge {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
+  letter-spacing: 0.05em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.version-pill {
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+/* Distinct danger/reset button style for active liveries */
+.btn.danger,
+button.danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-fg);
+}
+
+.btn.danger:hover:not(:disabled),
+button.danger:hover:not(:disabled) {
+  background: #3d1826;
+  border-color: #9e3550;
+  color: #ffd0d6;
+}
+
+/* Collapsible Livery Group header & toggle */
+.slot-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slot-mats-toggle {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 2px 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.slot-mats-toggle:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.slot-active-file {
+  color: var(--highlight);
+  font-weight: 500;
+}
+
+/* Flat outliner row-bar style for Customization tree */
+.cust-tree-list {
+  gap: 6px;
+}
+
+.cust-tree-node.is-root {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  gap: 5px;
+}
+
+.cust-tree-node.is-child {
+  padding: 4px 0 0 14px;
+  gap: 5px;
+}
+
+.cust-head.is-root-head {
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+}
+
+.cust-head.is-child-head {
+  background: rgba(15, 31, 56, 0.72);
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+}
+
+.cust-head.is-root-head .cust-label {
+  color: var(--text);
+  font-size: 11px;
+}
+
+.cust-head.is-child-head .cust-label {
+  color: #cfe0f8;
+  font-size: 10px;
+}
+
+/* Indent options under the row bar and connect them with a trunk + elbow line */
+.cust-tree-node > .cust-options,
+.cust-tree-node > .cust-empty-note {
+  position: relative;
+  padding-left: 14px;
+}
+
+.cust-tree-node > .cust-options::before,
+.cust-tree-node > .cust-empty-note::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: -5px;
+  height: 18px;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.cust-tree-node > .cust-options::after,
+.cust-tree-node > .cust-empty-note::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 13px;
+  width: 9px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+.cust-tree-children {
+  margin-top: 2px;
+  margin-left: 0;
+  padding-left: 0;
+}
+
+/* Only clip at root so child connector lines can extend up behind parent bars */
+.cust-tree-node.is-root {
+  overflow: hidden;
+}
+
+.cust-head {
+  position: relative;
+  z-index: 1;
+}
+
+.cust-head.is-child-head {
+  background: #0c192f;
+}
+
+/* Extend vertical trunk line straight up to the bottom of the parent row bar */
+.cust-tree-node.is-child::before {
+  left: 5px;
+  top: -200px;
+  bottom: 0;
+  background: var(--border-strong);
+}
+
+.cust-tree-node.is-child:last-child::before {
+  bottom: calc(100% - 17px);
+}
+
+.cust-tree-node.is-child::after {
+  left: 5px;
+  top: 17px;
+  width: 9px;
+  background: var(--border-strong);
+}
+
+/* Spinner / throbber for busy states */
+.busy,
+.busy-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.spinner {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(106, 168, 255, 0.25);
+  border-top-color: var(--accent-blue);
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Subtle alignment footnote at bottom of sidebar */
+.sidebar-footnote {
+  margin: 16px 0 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--muted-dim);
+  letter-spacing: 0.02em;
+}
+
+/* Per-card rendering overlay (greyed-out image + centered spinner) */
+.preview-img.is-rendering canvas,
+.preview-img.is-rendering img {
+  filter: grayscale(100%) brightness(0.65);
+  opacity: 0.55;
+  transition: filter 120ms ease, opacity 120ms ease;
+}
+
+.preview-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(5, 11, 22, 0.28);
+  pointer-events: none;
+}
+
+.spinner.lg {
+  width: 22px;
+  height: 22px;
+  border-width: 2.5px;
+}
+
+/* Inspect modal rendering pill & canvas dim + spinner */
+.pill.pill-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.spinner.sm {
+  width: 9px;
+  height: 9px;
+  border-width: 1.5px;
+  border-color: rgba(243, 196, 107, 0.28);
+  border-top-color: var(--warn-fg);
+}
+
+.modal-stage.is-rendering canvas {
+  filter: grayscale(100%) brightness(0.65);
+  opacity: 0.55;
+  transition: filter 120ms ease, opacity 120ms ease;
+}
+
+/* Prominent centered loading card for Inspect modal */
+.modal-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(3, 7, 16, 0.42);
+  backdrop-filter: blur(2px);
+  pointer-events: none;
+}
+
+.modal-loading-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 20px;
+  background: rgba(11, 22, 41, 0.94);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.spinner.xl {
+  width: 28px;
+  height: 28px;
+  border-width: 3px;
+}
+
+.modal-loading-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.modal-loading-text strong {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text);
+}
+
+.modal-loading-text span {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Config Editor v2: sticky highlight/tabs, collapsible group cards, searchable compact assign list */
+.config-sticky-head {
+  position: sticky;
+  top: -14px;
+  z-index: 5;
+  background: var(--panel);
+  margin: 10px -14px 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.config-sticky-head .highlight-banner {
+  margin-top: 0;
+}
+
+.highlight-banner span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.add-group-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 6px 10px;
+}
+
+.group-card.is-highlighted {
+  border-color: var(--highlight);
+  box-shadow: inset 2px 0 0 var(--highlight);
+}
+
+.group-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.group-mat-count {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 1px 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.group-empty-inline {
+  font-size: 10px;
+  color: var(--muted-dim);
+  font-style: italic;
+}
+
+.assign-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.assign-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.assign-filter-row .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.assign-group-filter {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 10px;
+}
+
+.assign-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.bulk-assign-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  background: var(--surface);
+  border: 1px solid var(--highlight);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #d6efff;
+}
+
+.bulk-assign-controls {
+  display: flex;
+  gap: 6px;
+}
+
+.bulk-assign-controls .group-select {
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.assign-row.compact {
+  padding: 6px 8px;
+  gap: 5px;
+  display: flex;
+  flex-direction: column;
+}
+
+.assign-row.compact.is-selected {
+  border-color: var(--accent-blue);
+  background: rgba(106, 168, 255, 0.06);
+}
+
+.assign-row.compact .assign-top {
+  margin-bottom: 0;
+  gap: 6px;
+}
+
+.assign-row.compact .slot-head {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  gap: 5px;
+}
+
+.assign-row.compact .group-select {
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.assign-check {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.icon-btn {
+  padding: 3px 6px;
+  min-width: 24px;
+  flex-shrink: 0;
+}
+
+/* Inline side labels for topbar segmented controls */
+.control-group {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.control-label {
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-dim);
+  white-space: nowrap;
+}
+
+/* Slight extra breathing room between labeled groups */
+.topbar-actions {
+  gap: 12px;
+}

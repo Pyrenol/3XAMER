@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ContentBounds, isEditableTarget, measureCanvasBounds } from "./canvasUtils";
 import { LiveryCompositor } from "./glCompositor";
+import { perfMark } from "./perf";
 import {
   BaseFallback,
   LiveryBlend,
   makePreviewFilename,
   RenderMode,
+  RenderSource,
   ShadingModel,
   triggerBlobDownload,
   ViewDef,
@@ -14,6 +17,7 @@ import {
 interface Props {
   aircraftName: string;
   view: ViewDef;
+  sources: RenderSource[];
   viewIndex: number;
   viewCount: number;
   resolution: { width: number; height: number };
@@ -36,82 +40,10 @@ interface Props {
   onClose: () => void;
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  if (tag === "TEXTAREA" || tag === "SELECT") return true;
-  if (tag === "INPUT") {
-    const type = (target as HTMLInputElement).type.toLowerCase();
-    return !["checkbox", "radio", "button", "submit", "file"].includes(type);
-  }
-  return false;
-}
-
-interface ContentBounds {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-function measureCanvasBounds(canvas: HTMLCanvasElement, padRatio = 0.04): ContentBounds | null {
-  const cw = canvas.width;
-  const ch = canvas.height;
-  if (cw === 0 || ch === 0) return null;
-
-  const probeMax = 256;
-  const scale = Math.min(1, probeMax / Math.max(cw, ch));
-  const pw = Math.max(1, Math.round(cw * scale));
-  const ph = Math.max(1, Math.round(ch * scale));
-
-  const probe = document.createElement("canvas");
-  probe.width = pw;
-  probe.height = ph;
-  const pctx = probe.getContext("2d", { willReadFrequently: true });
-  if (!pctx) return null;
-  pctx.drawImage(canvas, 0, 0, pw, ph);
-
-  const { data } = pctx.getImageData(0, 0, pw, ph);
-  let minX = pw;
-  let minY = ph;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < ph; y++) {
-    const row = y * pw * 4;
-    for (let x = 0; x < pw; x++) {
-      if (data[row + x * 4 + 3] > 8) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-
-  if (maxX < minX || maxY < minY) return null;
-
-  const invX = cw / pw;
-  const invY = ch / ph;
-  const bx = minX * invX;
-  const by = minY * invY;
-  const bw = (maxX - minX + 1) * invX;
-  const bh = (maxY - minY + 1) * invY;
-
-  const padX = bw * padRatio;
-  const padY = bh * padRatio;
-  const x = Math.max(0, bx - padX);
-  const y = Math.max(0, by - padY);
-  const w = Math.min(cw - x, bw + padX * 2);
-  const h = Math.min(ch - y, bh + padY * 2);
-
-  return { x, y, w, h };
-}
-
 export default function InspectModal({
   aircraftName,
   view,
+  sources,
   viewIndex,
   viewCount,
   resolution,
@@ -137,6 +69,7 @@ export default function InspectModal({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const contentBoundsRef = useRef<ContentBounds | null>(null);
+  const sourcesKey = sources.map((s) => s.key).join("|");
 
   const [viewState, setViewState] = useState({ zoom: 1, tx: 0, ty: 0 });
   const { zoom, tx, ty } = viewState;
@@ -145,8 +78,9 @@ export default function InspectModal({
   const [downloading, setDownloading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const maxTex = compositor.getMaxTextureSize();
-  const renderedW = Math.min(resolution.width, maxTex);
-  const renderedH = Math.min(resolution.height, maxTex);
+  const clampScale = Math.min(1, maxTex / Math.max(resolution.width, resolution.height));
+  const renderedW = Math.max(1, Math.round(resolution.width * clampScale));
+  const renderedH = Math.max(1, Math.round(resolution.height * clampScale));
   const isClamped = renderedW < resolution.width || renderedH < resolution.height;
 
   const fitToStage = useCallback(
@@ -176,50 +110,100 @@ export default function InspectModal({
   useEffect(() => {
     contentBoundsRef.current = null;
     fitToStage(null);
-  }, [fitToStage, view.id]);
+  }, [fitToStage, view.id, sourcesKey]);
 
   useEffect(() => {
     let cancelled = false;
+    let rafId = 0;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const texLimit = compositor.getMaxTextureSize();
-    canvas.width = Math.min(resolution.width, texLimit);
-    canvas.height = Math.min(resolution.height, texLimit);
+
+    const PREVIEW_MAX_DIM = 1600;
+    const needsUpgrade = Math.max(renderedW, renderedH) > PREVIEW_MAX_DIM;
+    const previewScale = needsUpgrade
+      ? PREVIEW_MAX_DIM / Math.max(renderedW, renderedH)
+      : 1;
+    const previewW = Math.max(64, Math.round(renderedW * previewScale));
+    const previewH = Math.max(64, Math.round(renderedH * previewScale));
+
     setRendering(true);
     setErr(null);
+    const t0 = performance.now();
 
-    compositor
-      .renderViewToCanvas(
-        view,
+    const runFullRes = async () => {
+      if (cancelled) return;
+      if (canvas.width !== renderedW || canvas.height !== renderedH) {
+        canvas.width = renderedW;
+        canvas.height = renderedH;
+      }
+      await compositor.renderViewToCanvas(
+        view.id,
+        sources,
         fileBlobs,
         canvas,
         mode,
         baseFallback,
         shadingModel,
         highlightSheetIds,
-        liveryBlend
-      )
-      .then(() => {
-        if (cancelled) return;
-        const shouldAutoFit = contentBoundsRef.current === null;
-        const bounds = measureCanvasBounds(canvas, 0.04);
-        contentBoundsRef.current = bounds;
-        if (shouldAutoFit && bounds) {
-          fitToStage(bounds);
+        liveryBlend,
+        resolution
+      );
+      if (cancelled) return;
+      const bounds = measureCanvasBounds(canvas, 0.04);
+      contentBoundsRef.current = bounds;
+      if (bounds) fitToStage(bounds);
+      perfMark("modal", view.id, performance.now() - t0);
+    };
+
+    (async () => {
+      try {
+        if (needsUpgrade) {
+          canvas.width = previewW;
+          canvas.height = previewH;
+          await compositor.renderViewToCanvas(
+            view.id,
+            sources,
+            fileBlobs,
+            canvas,
+            mode,
+            baseFallback,
+            shadingModel,
+            highlightSheetIds,
+            liveryBlend,
+            resolution
+          );
+          if (cancelled) return;
+          const previewBounds = measureCanvasBounds(canvas, 0.04);
+          if (previewBounds) {
+            const inv = 1 / previewScale;
+            const scaledBounds: ContentBounds = {
+              x: previewBounds.x * inv,
+              y: previewBounds.y * inv,
+              w: previewBounds.w * inv,
+              h: previewBounds.h * inv,
+            };
+            contentBoundsRef.current = scaledBounds;
+            fitToStage(scaledBounds);
+          }
+          await new Promise<void>((resolve) => {
+            rafId = requestAnimationFrame(() => resolve());
+          });
         }
-      })
-      .catch((e) => {
+        await runFullRes();
+      } catch (e) {
         if (!cancelled) setErr(e instanceof Error ? e.message : String(e));
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setRendering(false);
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
     };
   }, [
-    view,
+    view.id,
+    sources,
     fileBlobs,
     compositor,
     mode,
@@ -228,8 +212,10 @@ export default function InspectModal({
     highlightSheetIds,
     liveryBlend,
     liveryVersion,
-    resolution.width,
-    resolution.height,
+    resolution,
+    renderedW,
+    renderedH,
+    fitToStage,
   ]);
 
   useEffect(() => {
@@ -367,7 +353,12 @@ export default function InspectModal({
           </span>
           <span className="pill">{Math.round(zoom * 100)}%</span>
           {highlightLabel && <span className="pill highlight">Highlighting: {highlightLabel}</span>}
-          {rendering && <span className="pill warn">Rendering…</span>}
+          {rendering && (
+            <span className="pill warn pill-busy">
+              <span className="spinner sm" aria-hidden="true" />
+              Rendering…
+            </span>
+          )}
         </div>
 
         <div className="modal-controls">
@@ -449,13 +440,29 @@ export default function InspectModal({
 
       <div
         ref={stageRef}
-        className={`modal-stage checker ${previewBg === "light" ? "checker-light" : ""}`}
+        className={`modal-stage checker ${previewBg === "light" ? "checker-light" : ""} ${
+          rendering ? "is-rendering" : ""
+        }`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
         {err && <div className="error-banner floating">{err}</div>}
+        {rendering && (
+          <div className="modal-loading-overlay" role="status" aria-live="polite">
+            <div className="modal-loading-card">
+              <span className="spinner xl" aria-hidden="true" />
+              <div className="modal-loading-text">
+                <strong>Rendering view…</strong>
+                <span>
+                  {renderedW} × {renderedH}
+                  {isClamped ? " (clamped)" : ""}
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
         <canvas
           ref={canvasRef}
           style={{
