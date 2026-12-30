@@ -11,10 +11,15 @@ export interface LiveryGroupDef {
   sheet_ids: number[];
 }
 
+export type AspectMode = "match_area" | "fit_max_dim" | "square";
+export type SourceFormat = "3xamer" | "zip";
+
 export interface ViewDef {
   id: string;
   label: string;
   category: "orthographic" | "isometric";
+  width?: number;
+  height?: number;
   ortho_scale: number;
   uv_hi: string;
   uv_lo: string;
@@ -77,6 +82,7 @@ export interface AircraftManifest {
   generated_at: string;
   generator?: string;
   forward_axis: string;
+  aspect_mode?: AspectMode;
   resolution: { width: number; height: number };
   uv_mode: "repeat" | "clamp";
   uv_sheets: UvSheetDef[];
@@ -97,9 +103,11 @@ export type ChecksumStatus =
   | "not-provided";
 
 export interface LoadedPackage {
-  zipName: string;
+  fileName: string;
+  sourceFormat: SourceFormat;
   manifest: AircraftManifest;
   fileBlobs: Map<string, Blob>;
+  fileHashes?: Map<string, string>;
   checksumStatus: ChecksumStatus;
   hasBaseTextures: boolean;
   hasDepthTextures: boolean;
@@ -207,6 +215,16 @@ export function resolveActiveLayerIds(
     walk(cat);
   }
   return active;
+}
+
+export function getViewResolution(
+  manifest: AircraftManifest,
+  view: ViewDef
+): { width: number; height: number } {
+  return {
+    width: view.width ?? manifest.resolution.width,
+    height: view.height ?? manifest.resolution.height,
+  };
 }
 
 export function getRenderSourcesForView(

@@ -31,9 +31,10 @@ import {
   triggerBlobDownload,
   ViewDef,
   MODE_OPTIONS,
+  getViewResolution,
 } from "./types";
 import {
-  exportUpdatedZip,
+  exportUpdatedPackage,
   loadAndValidatePackage,
   sanitizeLiveryGroups,
 } from "./zipLoader";
@@ -361,46 +362,42 @@ export default function App() {
     }
 
     let cancelled = false;
-    const { width, height } = pkg.manifest.resolution;
     const heroCap = Math.min(maxTexSize, HERO_WIDE_MAX_DIM);
-    const heroScale = Math.min(1, heroCap / Math.max(width, height));
-    const heroW = Math.max(64, Math.round(width * heroScale));
-    const heroH = Math.max(64, Math.round(height * heroScale));
 
-    const thumbScale = Math.min(1, THUMB_MAX_DIM / Math.max(width, height));
-    const thumbW = Math.max(64, Math.round(width * thumbScale));
-    const thumbH = Math.max(64, Math.round(height * thumbScale));
+(async () => {
+  setBusyText(highlightSheetIds ? "Highlighting…" : "Updating previews…");
+  const tGrid = performance.now();
+  try {
+    for (const view of orderedViews.all) {
+      if (cancelled) break;
+      const canvas = cardCanvasRefs.current[view.id];
+      if (!canvas) continue;
 
-    (async () => {
-      setBusyText(highlightSheetIds ? "Highlighting…" : "Updating previews…");
-      const tGrid = performance.now();
-      try {
-        for (const view of orderedViews.all) {
-          if (cancelled) break;
-          const canvas = cardCanvasRefs.current[view.id];
-          if (!canvas) continue;
+      const viewRes = getViewResolution(pkg.manifest, view);
+      const isHeroWide = view.id === "left" || view.id === "right";
+      const cap = isHeroWide ? heroCap : THUMB_MAX_DIM;
+      const scale = Math.min(1, cap / Math.max(viewRes.width, viewRes.height));
+      const targetW = Math.max(64, Math.round(viewRes.width * scale));
+      const targetH = Math.max(64, Math.round(viewRes.height * scale));
 
-          const isHeroWide = view.id === "left" || view.id === "right";
-          const targetW = isHeroWide ? heroW : thumbW;
-          const targetH = isHeroWide ? heroH : thumbH;
-
-          if (canvas.width !== targetW || canvas.height !== targetH) {
-            canvas.width = targetW;
-            canvas.height = targetH;
-          }
-          const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
-          await comp.renderViewToCanvas(
-            view.id,
-            sources,
-            pkg.fileBlobs,
-            canvas,
-            mode,
-            effectiveBaseFallback,
-            shadingModel,
-            highlightSheetIds,
-            LIVERY_BLEND,
-            pkg.manifest.resolution
-          );
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
+      await comp.renderViewToCanvas(
+        view.id,
+        sources,
+        pkg.fileBlobs,
+        canvas,
+        mode,
+        effectiveBaseFallback,
+        shadingModel,
+        highlightSheetIds,
+        LIVERY_BLEND,
+        viewRes
+      );
+      // ...keep existing isHeroWide crop logic and setReadyViews...
           if (isHeroWide) {
             const bKey = `${pkgVersion}:${view.id}:${targetW}x${targetH}:${activeLayerIdsKey}`;
             let bounds = cropBoundsRef.current.get(bKey);
@@ -442,7 +439,7 @@ export default function App() {
 
   const handleZipFile = async (file: File) => {
     setError(null);
-    setBusyText("Validating ZIP package…");
+    setBusyText("Validating package…");
     const tZip = performance.now();
     try {
       const validated = await loadAndValidatePackage(file);
@@ -458,6 +455,8 @@ export default function App() {
         hasBaseTextures: validated.hasBaseTextures,
         hasDepthTextures: validated.hasDepthTextures,
         checksumStatus: validated.checksumStatus,
+        sourceFormat: validated.sourceFormat,
+        aspectMode: validated.manifest.aspect_mode ?? "square",
       });
       compositorRef.current?.clearAllLiveries();
       compositorRef.current?.clearViewCache();
@@ -653,24 +652,30 @@ export default function App() {
     setConfigDirty(false);
   };
 
-  const handleDownloadUpdatedZip = async () => {
+  const handleDownloadUpdatedPackage = async () => {
     if (!pkg || savingZip) return;
     setError(null);
     setSavingZip(true);
     try {
       const manifest = buildUpdatedManifest();
-      const zipBlob = await exportUpdatedZip(manifest, pkg.fileBlobs);
+      const outBlob = await exportUpdatedPackage(
+        pkg.sourceFormat,
+        manifest,
+        pkg.fileBlobs,
+        pkg.fileHashes
+      );
+      const ext = pkg.sourceFormat === "3xamer" ? ".3xamer" : ".zip";
       const nameChanged = manifest.aircraft_name !== pkg.manifest.aircraft_name;
       const baseName = nameChanged
         ? safeSlug(manifest.aircraft_name)
-        : pkg.zipName.replace(/(_grouped)?\.zip$/i, "");
-      const outZipName = `${baseName}_grouped.zip`;
-      triggerBlobDownload(zipBlob, outZipName);
-      setPkg({ ...pkg, manifest, zipName: outZipName });
+        : pkg.fileName.replace(/(_grouped)?\.(3xamer|zip)$/i, "");
+      const outFileName = `${baseName}_grouped${ext}`;
+      triggerBlobDownload(outBlob, outFileName);
+      setPkg({ ...pkg, manifest, fileName: outFileName });
       setManifestName(manifest.aircraft_name);
       setConfigDirty(false);
     } catch (e) {
-      setError(`Failed to save ZIP: ${e instanceof Error ? e.message : String(e)}`);
+      setError(`Failed to save package: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSavingZip(false);
     }
@@ -704,8 +709,10 @@ export default function App() {
     setError(null);
     setDownloadingViewId(view.id);
     try {
-      const outW = Math.min(pkg.manifest.resolution.width, maxTexSize);
-      const outH = Math.min(pkg.manifest.resolution.height, maxTexSize);
+      const viewRes = getViewResolution(pkg.manifest, view);
+      const clampScale = Math.min(1, maxTexSize / Math.max(viewRes.width, viewRes.height));
+      const outW = Math.max(1, Math.round(viewRes.width * clampScale));
+      const outH = Math.max(1, Math.round(viewRes.height * clampScale));
       const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
       const blob = await comp.renderViewToBlob(
         view.id,
@@ -718,7 +725,7 @@ export default function App() {
         shadingModel,
         highlightSheetIds,
         LIVERY_BLEND,
-        pkg.manifest.resolution
+        viewRes
       );
       triggerBlobDownload(
         blob,
@@ -857,7 +864,10 @@ export default function App() {
   const hasLoadedAnyLivery = Object.keys(loadedSheets).length > 0;
   const exceedsGpuMax =
     pkg !== null &&
-    (pkg.manifest.resolution.width > maxTexSize || pkg.manifest.resolution.height > maxTexSize);
+    pkg.manifest.views.some((v) => {
+      const r = getViewResolution(pkg.manifest, v);
+      return r.width > maxTexSize || r.height > maxTexSize;
+    });
   const activeViewIndex = activeView
     ? Math.max(
         0,
@@ -950,10 +960,10 @@ export default function App() {
               </div>
               <label className="btn">
                 <img src={zipIcon} alt="" className="ui-icon" />
-                Load ZIP
+                Load Package
                 <input
                   type="file"
-                  accept=".zip"
+                  accept=".3xamer,.zip"
                   hidden
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -996,17 +1006,17 @@ export default function App() {
           <div className={`dropzone ${dragOverZip ? "dragover" : ""}`}>
             <img src={zipIcon} alt="" className="ui-icon lg" />
             <h2>
-              Drop an exported 3XAMER <code>.zip</code> package anywhere
+              Drop an exported 3XAMER <code>.3xamer</code> or <code>.zip</code> package anywhere
             </h2>
             <p>
-              Requires <code>manifest.json</code> (schema v1.0 / v1.1 / v2.0) and all 10 rendered
+              Requires <code>manifest.json</code> (schema v1.0 / v1.1 / v2.0 / v3.0) and all 10 rendered
               views. Raw 3D models are rejected.
             </p>
             <label className="btn primary">
               Browse ZIP File
               <input
                 type="file"
-                accept=".zip"
+                accept=".3xamer,.zip"
                 hidden
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -1027,6 +1037,9 @@ export default function App() {
                 <span className="pill">
                   {pkg.manifest.resolution.width} × {pkg.manifest.resolution.height}
                 </span>
+                {pkg.manifest.aspect_mode && pkg.manifest.aspect_mode !== "square" && (
+                  <span className="pill">{pkg.manifest.aspect_mode.replace(/_/g, " ")}</span>
+                )}
                 <span className="pill">
                   {pkg.manifest.uv_sheets.length}{" "}
                   {pkg.manifest.sheet_grouping === "mesh" ? "meshes" : "materials"}
@@ -1234,16 +1247,16 @@ export default function App() {
                     />
                     <span className="field-hint">
                       Exports JSON as <code>{safeSlug(currentAircraftName)}_manifest.json</code>.
-                      The file inside the ZIP remains <code>manifest.json</code>.
+                      The file inside the package remains <code>manifest.json</code>.
                     </span>
                   </label>
 
                   <button
                     className="btn primary small full-width"
                     disabled={savingZip}
-                    onClick={handleDownloadUpdatedZip}
+                    onClick={handleDownloadUpdatedPackage}
                   >
-                    {savingZip ? "Repacking ZIP…" : "Download Updated ZIP"}
+                    {pkg.sourceFormat === "3xamer" ? "Download Updated .3xamer" : "Download Updated ZIP"}
                   </button>
                   <div className="config-save-row">
                     <button className="btn small" onClick={handleDownloadManifestJson}>
@@ -1441,7 +1454,7 @@ export default function App() {
           sources={activeViewSources}
           viewIndex={activeViewIndex}
           viewCount={orderedViews.all.length}
-          resolution={pkg.manifest.resolution}
+          resolution={getViewResolution(pkg.manifest, activeView)}
           fileBlobs={pkg.fileBlobs}
           compositor={compositorRef.current}
           mode={mode}

@@ -78,8 +78,9 @@ export default function InspectModal({
   const [downloading, setDownloading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const maxTex = compositor.getMaxTextureSize();
-  const renderedW = Math.min(resolution.width, maxTex);
-  const renderedH = Math.min(resolution.height, maxTex);
+  const clampScale = Math.min(1, maxTex / Math.max(resolution.width, resolution.height));
+  const renderedW = Math.max(1, Math.round(resolution.width * clampScale));
+  const renderedH = Math.max(1, Math.round(resolution.height * clampScale));
   const isClamped = renderedW < resolution.width || renderedH < resolution.height;
 
   const fitToStage = useCallback(

@@ -114,3 +114,4 @@ export function cropCanvasToBounds(
   canvas.height = sh;
   ctx.drawImage(cropCanvas, 0, 0);
 }
+
