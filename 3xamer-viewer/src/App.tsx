@@ -73,6 +73,7 @@ export default function App() {
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const cardOpenBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const cropBoundsRef = useRef<Map<string, ContentBounds | null>>(new Map());
+  const lastViewSigRef = useRef<Map<string, string>>(new Map());
 
   const [pkg, setPkg] = useState<LoadedPackage | null>(null);
   const [pkgVersion, setPkgVersion] = useState(0);
@@ -363,43 +364,59 @@ export default function App() {
 
     let cancelled = false;
     const heroCap = Math.min(maxTexSize, HERO_WIDE_MAX_DIM);
+    const hlKey = highlightSheetIds ? [...highlightSheetIds].sort((a, b) => a - b).join(",") : "";
 
-(async () => {
-  setBusyText(highlightSheetIds ? "Highlighting…" : "Updating previews…");
-  const tGrid = performance.now();
-  try {
-    for (const view of orderedViews.all) {
-      if (cancelled) break;
-      const canvas = cardCanvasRefs.current[view.id];
-      if (!canvas) continue;
+    (async () => {
+      const tGrid = performance.now();
+      let renderedAny = false;
+      try {
+        for (const view of orderedViews.all) {
+          if (cancelled) break;
+          const canvas = cardCanvasRefs.current[view.id];
+          if (!canvas) continue;
 
-      const viewRes = getViewResolution(pkg.manifest, view);
-      const isHeroWide = view.id === "left" || view.id === "right";
-      const cap = isHeroWide ? heroCap : THUMB_MAX_DIM;
-      const scale = Math.min(1, cap / Math.max(viewRes.width, viewRes.height));
-      const targetW = Math.max(64, Math.round(viewRes.width * scale));
-      const targetH = Math.max(64, Math.round(viewRes.height * scale));
+          const viewRes = getViewResolution(pkg.manifest, view);
+          const isHeroWide = view.id === "left" || view.id === "right";
+          const cap = isHeroWide ? heroCap : THUMB_MAX_DIM;
+          const scale = Math.min(1, cap / Math.max(viewRes.width, viewRes.height));
+          const targetW = Math.max(64, Math.round(viewRes.width * scale));
+          const targetH = Math.max(64, Math.round(viewRes.height * scale));
 
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-      const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
-      await comp.renderViewToCanvas(
-        view.id,
-        sources,
-        pkg.fileBlobs,
-        canvas,
-        mode,
-        effectiveBaseFallback,
-        shadingModel,
-        highlightSheetIds,
-        LIVERY_BLEND,
-        viewRes
-      );
-      // ...keep existing isHeroWide crop logic and setReadyViews...
+          const sources = getRenderSourcesForView(pkg.manifest, view, activeLayerIds);
+          const viewSourcesKey = sources.map((s) => s.key).join("|");
+          const sig = `${pkgVersion}|${targetW}x${targetH}|${mode}|${effectiveBaseFallback}|${shadingModel}|${liveryVersion}|${hlKey}|${viewSourcesKey}`;
+
+          if (lastViewSigRef.current.get(view.id) === sig) {
+            continue;
+          }
+
+          if (!renderedAny) {
+            renderedAny = true;
+            setBusyText(highlightSheetIds ? "Highlighting…" : "Updating previews…");
+          }
+
+          if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
+          }
+
+          await comp.renderViewToCanvas(
+            view.id,
+            sources,
+            pkg.fileBlobs,
+            canvas,
+            mode,
+            effectiveBaseFallback,
+            shadingModel,
+            highlightSheetIds,
+            LIVERY_BLEND,
+            viewRes,
+            () => cancelled
+          );
+          if (cancelled) break;
+
           if (isHeroWide) {
-            const bKey = `${pkgVersion}:${view.id}:${targetW}x${targetH}:${activeLayerIdsKey}`;
+            const bKey = `${pkgVersion}:${view.id}:${targetW}x${targetH}:${viewSourcesKey}`;
             let bounds = cropBoundsRef.current.get(bKey);
             if (bounds === undefined) {
               const tCrop = performance.now();
@@ -409,17 +426,19 @@ export default function App() {
             }
             if (bounds) cropCanvasToBounds(canvas, bounds);
           }
+
+          lastViewSigRef.current.set(view.id, sig);
           if (!cancelled) {
             setReadyViews((prev) => (prev[view.id] ? prev : { ...prev, [view.id]: true }));
           }
         }
-        if (!cancelled) {
+        if (!cancelled && renderedAny) {
           perfMark("grid", "render-all-views", performance.now() - tGrid);
         }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       } finally {
-        if (!cancelled) setBusyText(null);
+        if (!cancelled && renderedAny) setBusyText(null);
       }
     })();
 
@@ -461,6 +480,7 @@ export default function App() {
       compositorRef.current?.clearAllLiveries();
       compositorRef.current?.clearViewCache();
       cropBoundsRef.current.clear();
+      lastViewSigRef.current.clear();
       setReadyViews({});
       setLoadedSheets({});
       setLoadedGroups({});

@@ -1,3 +1,5 @@
+import { LRUCache } from "lru-cache";
+import * as twgl from "twgl.js";
 import { perfMark } from "./perf";
 import { BaseFallback, LiveryBlend, RenderMode, RenderSource, ShadingModel } from "./types";
 
@@ -74,10 +76,11 @@ vec3 hsv2rgb(vec3 c) {
 }
 
 void main() {
-  vec4 sh = texture(u_shading, v_uv);
-  if (sh.a < 0.005) discard;
-  if (u_alphaPass == 1 && sh.a < 0.98) discard;
-  if (u_alphaPass == 2 && sh.a >= 0.98) discard;
+  vec4 shRaw = texture(u_shading, v_uv);
+  if (shRaw.a < 0.005) discard;
+  if (u_alphaPass == 1 && shRaw.a < 0.98) discard;
+  if (u_alphaPass == 2 && shRaw.a >= 0.98) discard;
+  vec4 sh = vec4(shRaw.rgb / max(shRaw.a, 0.001), shRaw.a);
 
   vec4 hi = texture(u_uvHi, v_uv);
   float sheetId = floor(hi.b * 255.0 + 0.5);
@@ -99,7 +102,11 @@ void main() {
   } else if (u_mode == 4) {
     color = sheetId > 0.5 ? vec3(st.x, st.y, 0.2) : vec3(0.35);
   } else {
-    vec3 underRgb = u_useBase == 1 ? texture(u_base, v_uv).rgb : CLAY_RGB;
+    vec3 underRgb = CLAY_RGB;
+    if (u_useBase == 1) {
+      vec4 baseSample = texture(u_base, v_uv);
+      underRgb = baseSample.rgb / max(baseSample.a, 0.001);
+    }
     float lightFactor = (u_useBase == 1 && u_mode == 0) ? 1.0 : computeLight(sh.r, u_mode, u_legacyShading);
     color = underRgb * lightFactor;
   }
@@ -150,10 +157,11 @@ ${DEPTH_FN}
 #endif
 
 void main() {
-  vec4 sh = texture(u_shading, v_uv);
-  if (sh.a < 0.005) discard;
-  if (u_alphaPass == 1 && sh.a < 0.98) discard;
-  if (u_alphaPass == 2 && sh.a >= 0.98) discard;
+  vec4 shRaw = texture(u_shading, v_uv);
+  if (shRaw.a < 0.005) discard;
+  if (u_alphaPass == 1 && shRaw.a < 0.98) discard;
+  if (u_alphaPass == 2 && shRaw.a >= 0.98) discard;
+  vec4 sh = vec4(shRaw.rgb / max(shRaw.a, 0.001), shRaw.a);
 
   vec4 hi = texture(u_uvHi, v_uv);
   float sheetId = floor(hi.b * 255.0 + 0.5);
@@ -167,7 +175,11 @@ void main() {
   vec2 st = vec2(u16 / 65535.0, v16 / 65535.0);
 
   vec4 liv = texture(u_livery, vec2(st.x, 1.0 - st.y));
-  vec3 underRgb = u_useBase == 1 ? texture(u_base, v_uv).rgb : CLAY_RGB;
+  vec3 underRgb = CLAY_RGB;
+  if (u_useBase == 1) {
+    vec4 baseSample = texture(u_base, v_uv);
+    underRgb = baseSample.rgb / max(baseSample.a, 0.001);
+  }
 
   vec3 paintedRgb;
   if (u_useBase == 1 && u_multiplyBase == 1) {
@@ -189,7 +201,27 @@ void main() {
 }
 `;
 
-const MAX_THUMB_CACHE_ENTRIES = 64;
+const DOWNSCALE_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_src;
+uniform vec2 u_texelSize;
+
+void main() {
+  // 4-tap bilinear box filter (samples exact 4x4 neighborhood for a 2x downsample).
+  vec2 o = u_texelSize * 0.5;
+  vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec4 c = texture(u_src, uv + vec2(-o.x, -o.y))
+         + texture(u_src, uv + vec2( o.x, -o.y))
+         + texture(u_src, uv + vec2(-o.x,  o.y))
+         + texture(u_src, uv + vec2( o.x,  o.y));
+  fragColor = c * 0.25;
+}
+`;
+
+const MAX_THUMB_CACHE_BYTES = 256 * 1024 * 1024; // 256 MB cap for <=1024px entries
 const MAX_FULL_RES_CACHE_BYTES = 1024 * 1024 * 1024; // 1 GB cap for >1024px entries
 const THUMB_CACHE_THRESHOLD = 1024;
 const LAYER_LOAD_CONCURRENCY = 2;
@@ -217,41 +249,6 @@ interface CachedViewTextures {
   bytes: number;
 }
 
-interface BaseUniforms {
-  uvHi: WebGLUniformLocation | null;
-  uvLo: WebGLUniformLocation | null;
-  shading: WebGLUniformLocation | null;
-  base: WebGLUniformLocation | null;
-  highlightMask: WebGLUniformLocation | null;
-  depth: WebGLUniformLocation | null;
-  mode: WebGLUniformLocation | null;
-  useBase: WebGLUniformLocation | null;
-  legacyShading: WebGLUniformLocation | null;
-  highlightActive: WebGLUniformLocation | null;
-  alphaPass: WebGLUniformLocation | null;
-  skipPainted: WebGLUniformLocation | null;
-}
-
-interface SheetUniforms {
-  uvHi: WebGLUniformLocation | null;
-  uvLo: WebGLUniformLocation | null;
-  shading: WebGLUniformLocation | null;
-  base: WebGLUniformLocation | null;
-  livery: WebGLUniformLocation | null;
-  sheetMask: WebGLUniformLocation | null;
-  depth: WebGLUniformLocation | null;
-  mode: WebGLUniformLocation | null;
-  useBase: WebGLUniformLocation | null;
-  multiplyBase: WebGLUniformLocation | null;
-  legacyShading: WebGLUniformLocation | null;
-  alphaPass: WebGLUniformLocation | null;
-}
-
-interface ProgramEntry<U> {
-  prog: WebGLProgram;
-  uniforms: U;
-}
-
 interface SourcePlan {
   source: RenderSource;
   wantBase: boolean;
@@ -266,12 +263,13 @@ async function decodeBlobAsImage(
   blob: Blob,
   targetMaxDim?: number,
   nearest = false,
-  hintDims?: Dims
+  hintDims?: Dims,
+  premultiply = false
 ): Promise<DecodedImage> {
   if (typeof createImageBitmap === "function") {
     const baseOpts: ImageBitmapOptions = {
       imageOrientation: "none",
-      premultiplyAlpha: "none",
+      premultiplyAlpha: premultiply ? "premultiply" : "none",
       colorSpaceConversion: "none",
     };
 
@@ -319,38 +317,6 @@ async function decodeBlobAsImage(
   }
 }
 
-function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
-  const shader = gl.createShader(type);
-  if (!shader) throw new Error("Failed to allocate WebGL shader.");
-  gl.shaderSource(shader, src);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(shader);
-    gl.deleteShader(shader);
-    throw new Error(`Shader compile error: ${info}`);
-  }
-  return shader;
-}
-
-function linkProgram(gl: WebGL2RenderingContext, fragSrc: string): WebGLProgram {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
-  const prog = gl.createProgram();
-  if (!prog) throw new Error("Failed to allocate WebGL program.");
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.bindAttribLocation(prog, 0, "a_pos");
-  gl.linkProgram(prog);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    const info = gl.getProgramInfoLog(prog);
-    gl.deleteProgram(prog);
-    throw new Error(`Program link error: ${info}`);
-  }
-  return prog;
-}
-
 function modeToInt(mode: RenderMode): number {
   switch (mode) {
     case "cel":
@@ -372,13 +338,17 @@ export class LiveryCompositor {
   private renderQueue: Promise<unknown> = Promise.resolve();
   private onContextLost?: () => void;
 
-  private baseNoDepth: ProgramEntry<BaseUniforms>;
-  private baseDepth: ProgramEntry<BaseUniforms>;
-  private sheetNoDepth: ProgramEntry<SheetUniforms>;
-  private sheetDepth: ProgramEntry<SheetUniforms>;
+  private baseNoDepth: twgl.ProgramInfo;
+  private baseDepth: twgl.ProgramInfo;
+  private sheetNoDepth: twgl.ProgramInfo;
+  private sheetDepth: twgl.ProgramInfo;
+  private downscaleInfo: twgl.ProgramInfo;
 
-  private vao: WebGLVertexArrayObject;
-  private vbo: WebGLBuffer;
+  private ssFboInfo: twgl.FramebufferInfo | null = null;
+  private ssW = 0;
+  private ssH = 0;
+
+  private quadBufferInfo: twgl.BufferInfo;
   private dummyTex: WebGLTexture;
   private highlightTex: WebGLTexture;
   private paintedMaskTex: WebGLTexture;
@@ -393,9 +363,8 @@ export class LiveryCompositor {
   private liveryTextures = new Map<number, WebGLTexture>();
   private liveryRefCounts = new Map<WebGLTexture, number>();
 
-  private thumbViewCache = new Map<string, CachedViewTextures>();
-  private fullResViewCache = new Map<string, CachedViewTextures>();
-  private fullResCacheBytes = 0;
+  private thumbViewCache: LRUCache<string, CachedViewTextures>;
+  private fullResViewCache: LRUCache<string, CachedViewTextures>;
 
   private maxTexSize: number;
 
@@ -427,27 +396,18 @@ export class LiveryCompositor {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
 
-    this.baseNoDepth = this.createBaseEntry(false);
-    this.baseDepth = this.createBaseEntry(true);
-    this.sheetNoDepth = this.createSheetEntry(false);
-    this.sheetDepth = this.createSheetEntry(true);
+    this.baseNoDepth = twgl.createProgramInfo(gl, [VERT_SRC, withDepthDefine(BASE_FRAG_SRC, false)]);
+    this.baseDepth = twgl.createProgramInfo(gl, [VERT_SRC, withDepthDefine(BASE_FRAG_SRC, true)]);
+    this.sheetNoDepth = twgl.createProgramInfo(gl, [VERT_SRC, withDepthDefine(SHEET_FRAG_SRC, false)]);
+    this.sheetDepth = twgl.createProgramInfo(gl, [VERT_SRC, withDepthDefine(SHEET_FRAG_SRC, true)]);
+    this.downscaleInfo = twgl.createProgramInfo(gl, [VERT_SRC, DOWNSCALE_FRAG_SRC]);
 
-    const vao = gl.createVertexArray();
-    const vbo = gl.createBuffer();
-    if (!vao || !vbo) throw new Error("Failed to create WebGL quad buffer.");
-    this.vao = vao;
-    this.vbo = vbo;
-
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-      gl.STATIC_DRAW
-    );
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.bindVertexArray(null);
+    this.quadBufferInfo = twgl.createBufferInfoFromArrays(gl, {
+      a_pos: {
+        numComponents: 2,
+        data: [-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1],
+      },
+    });
 
     const dummy = gl.createTexture();
     if (!dummy) throw new Error("Failed to allocate fallback texture.");
@@ -469,61 +429,49 @@ export class LiveryCompositor {
 
     this.highlightTex = this.createMaskTexture();
     this.paintedMaskTex = this.createMaskTexture();
+
+    const makeCache = (maxSize: number) =>
+      new LRUCache<string, CachedViewTextures>({
+        maxSize,
+        sizeCalculation: (entry) => Math.max(1, entry.bytes),
+        dispose: (entry, _key, reason) => {
+          // Only delete GPU textures on eviction/clear, never when updating byte size in place.
+          if (reason !== "set") {
+            this.deleteViewEntry(entry);
+          }
+        },
+      });
+
+    this.thumbViewCache = makeCache(MAX_THUMB_CACHE_BYTES);
+    this.fullResViewCache = makeCache(MAX_FULL_RES_CACHE_BYTES);
   }
 
-  private createBaseEntry(useDepth: boolean): ProgramEntry<BaseUniforms> {
+  private ensureSupersampleFbo(w: number, h: number): twgl.FramebufferInfo {
     const gl = this.gl;
-    const prog = linkProgram(gl, withDepthDefine(BASE_FRAG_SRC, useDepth));
-    const uniforms: BaseUniforms = {
-      uvHi: gl.getUniformLocation(prog, "u_uvHi"),
-      uvLo: gl.getUniformLocation(prog, "u_uvLo"),
-      shading: gl.getUniformLocation(prog, "u_shading"),
-      base: gl.getUniformLocation(prog, "u_base"),
-      highlightMask: gl.getUniformLocation(prog, "u_highlightMask"),
-      depth: useDepth ? gl.getUniformLocation(prog, "u_depth") : null,
-      mode: gl.getUniformLocation(prog, "u_mode"),
-      useBase: gl.getUniformLocation(prog, "u_useBase"),
-      legacyShading: gl.getUniformLocation(prog, "u_legacyShading"),
-      highlightActive: gl.getUniformLocation(prog, "u_highlightActive"),
-      alphaPass: gl.getUniformLocation(prog, "u_alphaPass"),
-      skipPainted: gl.getUniformLocation(prog, "u_skipPainted"),
-    };
-    gl.useProgram(prog);
-    gl.uniform1i(uniforms.uvHi, 0);
-    gl.uniform1i(uniforms.uvLo, 1);
-    gl.uniform1i(uniforms.shading, 2);
-    gl.uniform1i(uniforms.base, 4);
-    gl.uniform1i(uniforms.highlightMask, 5);
-    if (uniforms.depth !== null) gl.uniform1i(uniforms.depth, 6);
-    return { prog, uniforms };
-  }
+    if (this.ssFboInfo && this.ssW === w && this.ssH === h) {
+      return this.ssFboInfo;
+    }
 
-  private createSheetEntry(useDepth: boolean): ProgramEntry<SheetUniforms> {
-    const gl = this.gl;
-    const prog = linkProgram(gl, withDepthDefine(SHEET_FRAG_SRC, useDepth));
-    const uniforms: SheetUniforms = {
-      uvHi: gl.getUniformLocation(prog, "u_uvHi"),
-      uvLo: gl.getUniformLocation(prog, "u_uvLo"),
-      shading: gl.getUniformLocation(prog, "u_shading"),
-      base: gl.getUniformLocation(prog, "u_base"),
-      livery: gl.getUniformLocation(prog, "u_livery"),
-      sheetMask: gl.getUniformLocation(prog, "u_sheetMask"),
-      depth: useDepth ? gl.getUniformLocation(prog, "u_depth") : null,
-      mode: gl.getUniformLocation(prog, "u_mode"),
-      useBase: gl.getUniformLocation(prog, "u_useBase"),
-      multiplyBase: gl.getUniformLocation(prog, "u_multiplyBase"),
-      legacyShading: gl.getUniformLocation(prog, "u_legacyShading"),
-      alphaPass: gl.getUniformLocation(prog, "u_alphaPass"),
-    };
-    gl.useProgram(prog);
-    gl.uniform1i(uniforms.uvHi, 0);
-    gl.uniform1i(uniforms.uvLo, 1);
-    gl.uniform1i(uniforms.shading, 2);
-    gl.uniform1i(uniforms.livery, 3);
-    gl.uniform1i(uniforms.base, 4);
-    gl.uniform1i(uniforms.sheetMask, 5);
-    if (uniforms.depth !== null) gl.uniform1i(uniforms.depth, 6);
-    return { prog, uniforms };
+    const attachments: twgl.AttachmentOptions[] = [
+      {
+        internalFormat: gl.RGBA8,
+        minMag: gl.LINEAR,
+        wrap: gl.CLAMP_TO_EDGE,
+      },
+      {
+        internalFormat: gl.DEPTH_COMPONENT24,
+        attachmentPoint: gl.DEPTH_ATTACHMENT,
+      },
+    ];
+
+    if (this.ssFboInfo) {
+      twgl.resizeFramebufferInfo(gl, this.ssFboInfo, attachments, w, h);
+    } else {
+      this.ssFboInfo = twgl.createFramebufferInfo(gl, attachments, w, h);
+    }
+    this.ssW = w;
+    this.ssH = h;
+    return this.ssFboInfo;
   }
 
   private createMaskTexture(): WebGLTexture {
@@ -561,44 +509,9 @@ export class LiveryCompositor {
     if (entry.depthTex) this.gl.deleteTexture(entry.depthTex);
   }
 
-  private evictCacheIfNeeded(
-    cache: Map<string, CachedViewTextures>,
-    isThumb: boolean,
-    incomingBytes: number,
-    protectedKeys?: Set<string>
-  ): void {
-    if (isThumb) {
-      if (cache.size < MAX_THUMB_CACHE_ENTRIES) return;
-      for (const [k, entry] of cache) {
-        if (cache.size < MAX_THUMB_CACHE_ENTRIES) break;
-        if (protectedKeys?.has(k)) continue;
-        this.deleteViewEntry(entry);
-        cache.delete(k);
-      }
-      return;
-    }
-
-    if (this.fullResCacheBytes + incomingBytes <= MAX_FULL_RES_CACHE_BYTES) return;
-    for (const [k, entry] of cache) {
-      if (this.fullResCacheBytes + incomingBytes <= MAX_FULL_RES_CACHE_BYTES) break;
-      if (protectedKeys?.has(k)) continue;
-      this.fullResCacheBytes = Math.max(0, this.fullResCacheBytes - entry.bytes);
-      this.deleteViewEntry(entry);
-      cache.delete(k);
-    }
-  }
-
   clearViewCache(): void {
-    for (const entry of this.thumbViewCache.values()) {
-      this.deleteViewEntry(entry);
-    }
     this.thumbViewCache.clear();
-
-    for (const entry of this.fullResViewCache.values()) {
-      this.deleteViewEntry(entry);
-    }
     this.fullResViewCache.clear();
-    this.fullResCacheBytes = 0;
   }
 
   private releaseLiveryTexture(tex: WebGLTexture): void {
@@ -664,8 +577,8 @@ export class LiveryCompositor {
     const limit = targetMaxDim ? Math.min(targetMaxDim, this.maxTexSize) : this.maxTexSize;
     if (w <= limit && h <= limit) return decoded.img;
     const scale = limit / Math.max(w, h);
-    const dw = Math.max(1, Math.floor(w * scale));
-    const dh = Math.max(1, Math.floor(h * scale));
+    const dw = Math.max(1, Math.round(w * scale));
+    const dh = Math.max(1, Math.round(h * scale));
     if (!this.scaleCanvas) {
       this.scaleCanvas = document.createElement("canvas");
       this.scaleCtx = this.scaleCanvas.getContext("2d");
@@ -682,7 +595,8 @@ export class LiveryCompositor {
     decoded: DecodedImage,
     nearest: boolean,
     repeat: boolean,
-    targetMaxDim?: number
+    targetMaxDim?: number,
+    premultiply = false
   ): { tex: WebGLTexture; bytes: number } {
     const gl = this.gl;
     const tex = gl.createTexture();
@@ -690,7 +604,11 @@ export class LiveryCompositor {
 
     const src = this.prepareSource(decoded, nearest, targetMaxDim);
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply ? 1 : 0);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    if (premultiply) {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    }
 
     const wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE;
     const filter = nearest ? gl.NEAREST : gl.LINEAR;
@@ -708,8 +626,7 @@ export class LiveryCompositor {
     wantBase: boolean,
     wantDepth: boolean,
     maxDim: number,
-    hintDims?: Dims,
-    protectedKeys?: Set<string>
+    hintDims?: Dims
   ): Promise<CachedViewTextures> {
     const isThumb = maxDim <= THUMB_CACHE_THRESHOLD;
     const cache = isThumb ? this.thumbViewCache : this.fullResViewCache;
@@ -717,21 +634,16 @@ export class LiveryCompositor {
 
     const existing = cache.get(key);
     if (existing) {
-      cache.delete(key);
-      cache.set(key, existing);
-
+      let bytesChanged = false;
       if (wantBase && !existing.baseTex && source.base) {
         const baseBlob = fileBlobs.get(source.base);
         if (baseBlob) {
-          const baseDec = await decodeBlobAsImage(baseBlob, maxDim, false, hintDims);
+          const baseDec = await decodeBlobAsImage(baseBlob, maxDim, false, hintDims, true);
           try {
-            const up = this.uploadTexture(baseDec, false, false, maxDim);
+            const up = this.uploadTexture(baseDec, false, false, maxDim, true);
             existing.baseTex = up.tex;
             existing.bytes += up.bytes;
-            if (!isThumb) {
-              this.fullResCacheBytes += up.bytes;
-              this.evictCacheIfNeeded(cache, false, 0, protectedKeys);
-            }
+            bytesChanged = true;
           } finally {
             baseDec.revoke();
           }
@@ -745,14 +657,14 @@ export class LiveryCompositor {
             const up = this.uploadTexture(depthDec, true, false, maxDim);
             existing.depthTex = up.tex;
             existing.bytes += up.bytes;
-            if (!isThumb) {
-              this.fullResCacheBytes += up.bytes;
-              this.evictCacheIfNeeded(cache, false, 0, protectedKeys);
-            }
+            bytesChanged = true;
           } finally {
             depthDec.revoke();
           }
         }
+      }
+      if (bytesChanged) {
+        cache.set(key, existing);
       }
       return existing;
     }
@@ -774,8 +686,8 @@ export class LiveryCompositor {
     const [hiDec, loDec, shDec, baseDec, depthDec] = await Promise.all([
       decodeBlobAsImage(hiBlob),
       decodeBlobAsImage(loBlob),
-      decodeBlobAsImage(alphaBlob, maxDim, false, hintDims),
-      wantBase && baseBlob ? decodeBlobAsImage(baseBlob, maxDim, false, hintDims) : Promise.resolve(null),
+      decodeBlobAsImage(alphaBlob, maxDim, false, hintDims, true),
+      wantBase && baseBlob ? decodeBlobAsImage(baseBlob, maxDim, false, hintDims, true) : Promise.resolve(null),
       wantDepth && depthBlob ? decodeBlobAsImage(depthBlob) : Promise.resolve(null),
     ]);
     perfMark("gl-decode", `${viewId}:${source.key}@${maxDim}`, performance.now() - tDec);
@@ -783,11 +695,11 @@ export class LiveryCompositor {
     const tUp = performance.now();
     let entry: CachedViewTextures;
     try {
-      const hiUp = this.uploadTexture(hiDec, true, false, maxDim);
-      const loUp = this.uploadTexture(loDec, true, false, maxDim);
-      const shUp = this.uploadTexture(shDec, false, false, maxDim);
-      const baseUp = baseDec ? this.uploadTexture(baseDec, false, false, maxDim) : null;
-      const depthUp = depthDec ? this.uploadTexture(depthDec, true, false, maxDim) : null;
+      const hiUp = this.uploadTexture(hiDec, true, false, maxDim, false);
+      const loUp = this.uploadTexture(loDec, true, false, maxDim, false);
+      const shUp = this.uploadTexture(shDec, false, false, maxDim, true);
+      const baseUp = baseDec ? this.uploadTexture(baseDec, false, false, maxDim, true) : null;
+      const depthUp = depthDec ? this.uploadTexture(depthDec, true, false, maxDim, false) : null;
       entry = {
         hiTex: hiUp.tex,
         loTex: loUp.tex,
@@ -810,12 +722,7 @@ export class LiveryCompositor {
     }
     perfMark("gl-upload", `${viewId}:${source.key}@${maxDim}`, performance.now() - tUp);
 
-    this.evictCacheIfNeeded(cache, isThumb, entry.bytes, protectedKeys);
     cache.set(key, entry);
-    if (!isThumb) {
-      this.fullResCacheBytes += entry.bytes;
-    }
-
     return entry;
   }
 
@@ -871,26 +778,6 @@ export class LiveryCompositor {
     return run;
   }
 
-  private bindSourceTextures(
-    tex: CachedViewTextures,
-    wantBase: boolean,
-    wantDepth: boolean
-  ): void {
-    const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex.hiTex);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, tex.loTex);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, tex.shTex);
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, wantBase && tex.baseTex ? tex.baseTex : this.dummyTex);
-    if (wantDepth) {
-      gl.activeTexture(gl.TEXTURE6);
-      gl.bindTexture(gl.TEXTURE_2D, tex.depthTex ? tex.depthTex : this.dummyTex);
-    }
-  }
-
   private drawPass(
     alphaPass: 0 | 1 | 2,
     useDepth: boolean,
@@ -905,8 +792,8 @@ export class LiveryCompositor {
     texToSheets: Map<WebGLTexture, number[]>
   ): void {
     const gl = this.gl;
-    const baseEntry = useDepth ? this.baseDepth : this.baseNoDepth;
-    const sheetEntry = useDepth ? this.sheetDepth : this.sheetNoDepth;
+    const baseInfo = useDepth ? this.baseDepth : this.baseNoDepth;
+    const sheetInfo = useDepth ? this.sheetDepth : this.sheetNoDepth;
     const skipPaintedInt = drawLiveries ? 1 : 0;
 
     if (useDepth) gl.depthMask(depthWrite);
@@ -915,33 +802,47 @@ export class LiveryCompositor {
       const plan = sourcePlans[i];
       const tex = loaded[i];
       const useBaseInt = plan.wantBase && tex.baseTex ? 1 : 0;
+      const baseTex = plan.wantBase && tex.baseTex ? tex.baseTex : this.dummyTex;
 
-      this.bindSourceTextures(tex, plan.wantBase, useDepth);
-      gl.activeTexture(gl.TEXTURE5);
-      gl.bindTexture(gl.TEXTURE_2D, hlActive ? this.highlightTex : this.paintedMaskTex);
+      const sharedUniforms: Record<string, unknown> = {
+        u_uvHi: tex.hiTex,
+        u_uvLo: tex.loTex,
+        u_shading: tex.shTex,
+        u_base: baseTex,
+        u_mode: modeInt,
+        u_useBase: useBaseInt,
+        u_legacyShading: legacyInt,
+        u_alphaPass: alphaPass,
+      };
+      if (useDepth) {
+        sharedUniforms.u_depth = tex.depthTex ?? this.dummyTex;
+      }
 
-      gl.useProgram(baseEntry.prog);
-      gl.uniform1i(baseEntry.uniforms.mode, modeInt);
-      gl.uniform1i(baseEntry.uniforms.useBase, useBaseInt);
-      gl.uniform1i(baseEntry.uniforms.legacyShading, legacyInt);
-      gl.uniform1i(baseEntry.uniforms.highlightActive, hlActive ? 1 : 0);
-      gl.uniform1i(baseEntry.uniforms.alphaPass, alphaPass);
-      gl.uniform1i(baseEntry.uniforms.skipPainted, skipPaintedInt);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.useProgram(baseInfo.program);
+      twgl.setBuffersAndAttributes(gl, baseInfo, this.quadBufferInfo);
+      twgl.setUniforms(baseInfo, {
+        ...sharedUniforms,
+        u_highlightMask: hlActive ? this.highlightTex : this.paintedMaskTex,
+        u_highlightActive: hlActive ? 1 : 0,
+        u_skipPainted: skipPaintedInt,
+      });
+      twgl.drawBufferInfo(gl, this.quadBufferInfo);
 
       if (drawLiveries) {
-        gl.useProgram(sheetEntry.prog);
-        gl.uniform1i(sheetEntry.uniforms.mode, modeInt);
-        gl.uniform1i(sheetEntry.uniforms.useBase, useBaseInt);
-        gl.uniform1i(sheetEntry.uniforms.multiplyBase, multiplyBaseInt);
-        gl.uniform1i(sheetEntry.uniforms.legacyShading, legacyInt);
-        gl.uniform1i(sheetEntry.uniforms.alphaPass, alphaPass);
+        gl.useProgram(sheetInfo.program);
+        twgl.setBuffersAndAttributes(gl, sheetInfo, this.quadBufferInfo);
+        twgl.setUniforms(sheetInfo, {
+          ...sharedUniforms,
+          u_multiplyBase: multiplyBaseInt,
+        });
 
         for (const [livTex, sheetIds] of texToSheets.entries()) {
           this.updateHighlightMask(sheetIds);
-          gl.activeTexture(gl.TEXTURE3);
-          gl.bindTexture(gl.TEXTURE_2D, livTex);
-          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          twgl.setUniforms(sheetInfo, {
+            u_sheetMask: this.highlightTex,
+            u_livery: livTex,
+          });
+          twgl.drawBufferInfo(gl, this.quadBufferInfo);
         }
       }
     }
@@ -959,8 +860,10 @@ export class LiveryCompositor {
     highlightSheetIds: number[] | undefined,
     liveryBlend: LiveryBlend,
     destCanvas: HTMLCanvasElement | null,
-    hintDims?: Dims
+    hintDims?: Dims,
+    isCancelled?: () => boolean
   ): Promise<void> {
+    if (isCancelled?.()) return;
     if (this.gl.isContextLost()) {
       throw new Error(
         "WebGL2 context was lost (likely out of GPU memory). Reload the page and try again."
@@ -970,13 +873,24 @@ export class LiveryCompositor {
     const w = Math.min(outWidth, this.maxTexSize);
     const h = Math.min(outHeight, this.maxTexSize);
     const maxDim = Math.max(w, h);
+    const useSupersample =
+      maxDim <= THUMB_CACHE_THRESHOLD &&
+      w * 2 <= this.maxTexSize &&
+      h * 2 <= this.maxTexSize;
+    const renderW = useSupersample ? w * 2 : w;
+    const renderH = useSupersample ? h * 2 : h;
+    const renderMaxDim = Math.max(renderW, renderH);
 
     const gl = this.gl;
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
     }
-    gl.viewport(0, 0, w, h);
+    twgl.bindFramebufferInfo(
+      gl,
+      useSupersample ? this.ensureSupersampleFbo(renderW, renderH) : null
+    );
+    gl.viewport(0, 0, renderW, renderH);
     gl.depthMask(true);
     gl.clearDepth(1.0);
     gl.clearColor(0, 0, 0, 0);
@@ -1010,12 +924,11 @@ export class LiveryCompositor {
         Boolean(source.base && fileBlobs.has(source.base)) &&
         modeSupportsBase,
     }));
-    const protectedKeys = new Set(sourcePlans.map((p) => `${maxDim}:${p.source.key}:${viewId}`));
-
-    // Resolve all layer textures before drawing so Stage 2 never re-awaits or evicts active layers.
+    // Resolve all layer textures before drawing so Stage 2 never re-awaits active layers.
     const tLoad = performance.now();
     const loaded: CachedViewTextures[] = new Array(sourcePlans.length);
     for (let i = 0; i < sourcePlans.length; i += LAYER_LOAD_CONCURRENCY) {
+      if (isCancelled?.()) return;
       const batch = sourcePlans.slice(i, i + LAYER_LOAD_CONCURRENCY);
       const batchRes = await Promise.all(
         batch.map((p) =>
@@ -1025,9 +938,8 @@ export class LiveryCompositor {
             fileBlobs,
             p.wantBase,
             useDepth,
-            maxDim,
-            hintDims,
-            protectedKeys
+            renderMaxDim,
+            hintDims
           )
         )
       );
@@ -1035,6 +947,7 @@ export class LiveryCompositor {
         loaded[i + j] = batchRes[j];
       }
     }
+    if (isCancelled?.()) return;
     perfMark("gl-load", `${viewId}@${maxDim} (${sourcePlans.length}L)`, performance.now() - tLoad);
 
     const texToSheets = new Map<WebGLTexture, number[]>();
@@ -1050,7 +963,6 @@ export class LiveryCompositor {
     }
 
     const tDraw = performance.now();
-    gl.bindVertexArray(this.vao);
 
     if (hlActive) {
       this.updateHighlightMask(highlightSheetIds);
@@ -1120,7 +1032,22 @@ export class LiveryCompositor {
       gl.disable(gl.BLEND);
     }
 
-    gl.bindVertexArray(null);
+    if (useSupersample && this.ssFboInfo) {
+      twgl.bindFramebufferInfo(gl, null);
+      gl.viewport(0, 0, w, h);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.useProgram(this.downscaleInfo.program);
+      twgl.setBuffersAndAttributes(gl, this.downscaleInfo, this.quadBufferInfo);
+      twgl.setUniforms(this.downscaleInfo, {
+        u_src: this.ssFboInfo.attachments[0],
+        u_texelSize: [1 / renderW, 1 / renderH],
+      });
+      twgl.drawBufferInfo(gl, this.quadBufferInfo);
+    }
 
     if (destCanvas) {
       const ctx = destCanvas.getContext("2d");
@@ -1178,7 +1105,8 @@ export class LiveryCompositor {
     shadingModel: ShadingModel,
     highlightSheetIds?: number[],
     liveryBlend: LiveryBlend = "replace",
-    hintDims?: Dims
+    hintDims?: Dims,
+    isCancelled?: () => boolean
   ): Promise<void> {
     return this.runExclusive(() =>
       this.drawView(
@@ -1193,7 +1121,8 @@ export class LiveryCompositor {
         highlightSheetIds,
         liveryBlend,
         destCanvas,
-        hintDims
+        hintDims,
+        isCancelled
       )
     );
   }
@@ -1206,11 +1135,23 @@ export class LiveryCompositor {
     this.gl.deleteTexture(this.dummyTex);
     this.gl.deleteTexture(this.highlightTex);
     this.gl.deleteTexture(this.paintedMaskTex);
-    this.gl.deleteBuffer(this.vbo);
-    this.gl.deleteVertexArray(this.vao);
-    this.gl.deleteProgram(this.baseNoDepth.prog);
-    this.gl.deleteProgram(this.baseDepth.prog);
-    this.gl.deleteProgram(this.sheetNoDepth.prog);
-    this.gl.deleteProgram(this.sheetDepth.prog);
+    const posBuf = this.quadBufferInfo.attribs?.a_pos?.buffer;
+    if (posBuf) this.gl.deleteBuffer(posBuf);
+    this.gl.deleteProgram(this.baseNoDepth.program);
+    this.gl.deleteProgram(this.baseDepth.program);
+    this.gl.deleteProgram(this.sheetNoDepth.program);
+    this.gl.deleteProgram(this.sheetDepth.program);
+    this.gl.deleteProgram(this.downscaleInfo.program);
+    if (this.ssFboInfo) {
+      this.gl.deleteFramebuffer(this.ssFboInfo.framebuffer);
+      for (const att of this.ssFboInfo.attachments) {
+        if (att instanceof WebGLRenderbuffer) {
+          this.gl.deleteRenderbuffer(att);
+        } else {
+          this.gl.deleteTexture(att);
+        }
+      }
+      this.ssFboInfo = null;
+    }
   }
 }
