@@ -22,12 +22,15 @@ def _save_rgba8_webp_native(
     quality: int = 100,
     scene=None,
 ) -> str:
-    """Write an 8-bit RGBA WebP using Blender's native encoder (quality=100 is lossless)."""
+    """Write an 8-bit WebP using Blender's native encoder (quality=100 is lossless)."""
     if scene is None:
         scene = bpy.context.scene
 
     h, w, _ = rgba_uint8_top_down.shape
-    img = bpy.data.images.new("_3XAMERTemp_WebP", width=w, height=h, alpha=True, float_buffer=False)
+    has_alpha = not bool(np.all(rgba_uint8_top_down[:, :, 3] == 255))
+    img = bpy.data.images.new(
+        "_3XAMERTemp_WebP", width=w, height=h, alpha=has_alpha, float_buffer=False
+    )
     img.colorspace_settings.name = "Non-Color"
 
     # Flip back to Blender bottom-up float32 [0, 1]
@@ -46,7 +49,7 @@ def _save_rgba8_webp_native(
 
     try:
         img_s.file_format = "WEBP"
-        img_s.color_mode = "RGBA"
+        img_s.color_mode = "RGBA" if has_alpha else "RGB"
         img_s.quality = quality
         scene.view_settings.view_transform = "Raw"
         scene.view_settings.look = "None"
@@ -127,10 +130,18 @@ def pack_exr_to_uv_maps(
     wrap_uvs: bool = True,
     data_format: str = "PNG",
     scene=None,
+    uv_bits: int = 13,
 ) -> tuple[str, str]:
-    """Pack float32 EXR UV+sheet_id pass into split 16-bit hi/lo RGBA8 maps."""
+    """Pack float32 EXR UV+sheet_id pass into split 16-bit hi/lo RGBA8 maps.
+
+    uv_bits=13 (8192 steps) removes the lowest 3 bits of incompressible noise
+    while keeping 0.5-texel accuracy on 4K liveries and 1-texel on 8K.
+    """
     rgba = _load_exr_top_down(exr_path)
     h, w, _ = rgba.shape
+
+    shift = max(0, 16 - uv_bits)
+    max_val = float((1 << uv_bits) - 1)
 
     uv_hi = np.zeros((h, w, 4), dtype=np.uint8)
     uv_lo = np.zeros((h, w, 4), dtype=np.uint8)
@@ -164,8 +175,8 @@ def pack_exr_to_uv_maps(
             u_norm = np.clip(u_raw, 0.0, 1.0)
             v_norm = np.clip(v_raw, 0.0, 1.0)
 
-        u16 = np.rint(u_norm * 65535.0).astype(np.uint16)
-        v16 = np.rint(v_norm * 65535.0).astype(np.uint16)
+        u16 = (np.rint(u_norm * max_val).astype(np.uint16)) << shift
+        v16 = (np.rint(v_norm * max_val).astype(np.uint16)) << shift
         sid = np.clip(np.rint(sid_raw * 255.0), 1, 255).astype(np.uint8)
 
         hi_strip = uv_hi[y0:y1]
@@ -189,10 +200,11 @@ def pack_exr_to_uv_maps(
 def pack_exr_to_shading_map(
     exr_path: str,
     shading_path: str,
-    data_format: str = "PNG",
+    data_format: str = "WEBP_LOSSY",
     scene=None,
+    webp_quality: int = 82,
 ) -> str:
-    """Pack linear Raw float32 shading EXR into lossless 8-bit PNG or WebP."""
+    """Pack linear Raw float32 shading EXR into lossy WebP (default) or lossless PNG/WebP."""
     rgba = _load_exr_top_down(exr_path)
     a = np.clip(rgba[:, :, 3], 0.0, 1.0)
     a_u8 = np.rint(a * 255.0).astype(np.uint8)
@@ -202,10 +214,15 @@ def pack_exr_to_shading_map(
 
     mask = a_u8 > 0
     if np.any(mask):
-        straight_rgb = rgba[mask, :3] / a[mask, None]
-        out[mask, :3] = np.rint(np.clip(straight_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+        # Single grayscale channel duplicated into RGB so PNG writer can use Gray+Alpha
+        gray = np.rint(np.clip(rgba[mask, 0] / a[mask], 0.0, 1.0) * 255.0).astype(np.uint8)
+        out[mask, 0] = gray
+        out[mask, 1] = gray
+        out[mask, 2] = gray
 
     del rgba
+    if data_format == "WEBP_LOSSY":
+        return _save_rgba8_webp_native(shading_path, out, quality=webp_quality, scene=scene)
     return _write_data_rgba8(shading_path, out, data_format=data_format, scene=scene)
 
 
@@ -220,15 +237,17 @@ def analyze_and_pack_depth_exr(
     skip_if_empty_or_occluded: bool = False,
     depth_eps: int = 2,
 ) -> tuple[str | None, str | None, np.ndarray | None]:
-    """Pack linear ortho View Z Depth into 24-bit big-endian RGB (A=255 hit, A=0 sky).
+    """Pack linear ortho View Z Depth into 16-bit big-endian R,G (B=0) for rgb24_norm compat.
 
-    Returns (sha256_or_None, skip_reason_or_None, opaque_depth_u32_if_base).
-    When skip_if_empty_or_occluded is True, skips writing if the layer has no visible
-    pixels or every visible pixel is behind base_opaque_depth.
+    Keeps the exact same 24-bit RGB layout (R*65536 + G*256 + B) while removing the
+    noisy micron-level low byte that defeats PNG/WebP compression.
     """
     rgba = _load_exr_top_down(exr_path)
     h, w, _ = rgba.shape
     alpha = rgba[:, :, 3]
+
+    depth_span = max(float(clip_end - clip_start), 1e-6)
+    eps_u24 = max(1, depth_eps) << 8
 
     if skip_if_empty_or_occluded:
         any_mask = alpha > 0.005
@@ -236,27 +255,24 @@ def analyze_and_pack_depth_exr(
             del rgba
             return None, "empty", None
 
-        depth_span = max(float(clip_end - clip_start), 1e-6)
         if base_opaque_depth is not None:
             z_hit = rgba[:, :, 0][any_mask]
             d_norm = np.clip((z_hit - clip_start) / depth_span, 0.0, 1.0)
-            d24_hit = np.rint(d_norm * 16777215.0).astype(np.uint32)
+            d24_hit = (np.rint(d_norm * 65535.0).astype(np.uint32)) << 8
             base_d = base_opaque_depth[any_mask]
-            # Occluded only if base is opaque (not 0xFFFFFFFF) AND strictly in front
-            occluded = (base_d != 0xFFFFFFFF) & (base_d + depth_eps < d24_hit)
+            occluded = (base_d != 0xFFFFFFFF) & (base_d + eps_u24 < d24_hit)
             if bool(np.all(occluded)):
                 del rgba
                 return None, "occluded", None
 
     depth_rgba = np.zeros((h, w, 4), dtype=np.uint8)
-    depth_rgba[:, :, :3] = 255
+    depth_rgba[:, :, :2] = 255  # B stays 0 for sky and geometry
     opaque_out = (
         np.full((h, w), 0xFFFFFFFF, dtype=np.uint32)
         if base_opaque_depth is None and not skip_if_empty_or_occluded
         else None
     )
 
-    depth_span = max(float(clip_end - clip_start), 1e-6)
     chunk_rows = 512
     for y0 in range(0, h, chunk_rows):
         y1 = min(y0 + chunk_rows, h)
@@ -267,12 +283,12 @@ def analyze_and_pack_depth_exr(
 
         z_raw = strip[:, :, 0][mask]
         d_norm = np.clip((z_raw - clip_start) / depth_span, 0.0, 1.0)
-        d24 = np.rint(d_norm * 16777215.0).astype(np.uint32)
+        d16 = np.rint(d_norm * 65535.0).astype(np.uint32)
 
         out_strip = depth_rgba[y0:y1]
-        out_strip[mask, 0] = ((d24 >> 16) & 0xFF).astype(np.uint8)
-        out_strip[mask, 1] = ((d24 >> 8) & 0xFF).astype(np.uint8)
-        out_strip[mask, 2] = (d24 & 0xFF).astype(np.uint8)
+        out_strip[mask, 0] = ((d16 >> 8) & 0xFF).astype(np.uint8)
+        out_strip[mask, 1] = (d16 & 0xFF).astype(np.uint8)
+        out_strip[mask, 2] = 0
         out_strip[mask, 3] = 255
 
         if opaque_out is not None:
@@ -280,7 +296,7 @@ def analyze_and_pack_depth_exr(
             if np.any(opaque_mask):
                 z_op = strip[:, :, 0][opaque_mask]
                 d_op = np.clip((z_op - clip_start) / depth_span, 0.0, 1.0)
-                opaque_out[y0:y1][opaque_mask] = np.rint(d_op * 16777215.0).astype(np.uint32)
+                opaque_out[y0:y1][opaque_mask] = (np.rint(d_op * 65535.0).astype(np.uint32)) << 8
 
     del rgba
     sha = _write_data_rgba8(depth_path, depth_rgba, data_format=data_format, scene=scene)

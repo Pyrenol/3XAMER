@@ -348,6 +348,7 @@ def export_aircraft_package(
 
     data_ext = ".webp" if data_map_format == "WEBP_LOSSLESS" else ".png"
     base_ext = ".webp" if use_webp_base else ".png"
+    shading_ext = ".webp"
 
     if context.active_object and context.active_object.mode != "OBJECT":
         try:
@@ -707,7 +708,7 @@ def export_aircraft_package(
                             "base": base_rel,
                         }
                         if include_shading_pass:
-                            entry["shading"] = f"{rel_prefix}/{vid}/shading{data_ext}"
+                            entry["shading"] = f"{rel_prefix}/{vid}/shading{shading_ext}"
                         if include_depth:
                             entry["depth"] = depth_entries[vid]
 
@@ -768,15 +769,15 @@ def export_aircraft_package(
 
                             vdir = view_dirs[vid]
                             shading_exr = os.path.join(vdir, "shading_raw.exr")
-                            shading_abs = os.path.join(vdir, f"shading{data_ext}")
+                            shading_abs = os.path.join(vdir, f"shading{shading_ext}")
                             scene.render.filepath = shading_exr
                             bpy.ops.render.render(write_still=True)
                             shading_sha = pack_exr_to_shading_map(
-                                shading_exr, shading_abs, data_format=data_map_format, scene=scene
+                                shading_exr, shading_abs, data_format="WEBP_LOSSY", scene=scene
                             )
                             os.remove(shading_exr)
 
-                            shading_rel = f"{rel_prefix}/{vid}/shading{data_ext}"
+                            shading_rel = f"{rel_prefix}/{vid}/shading{shading_ext}"
                             file_entries.append((shading_rel, shading_abs))
                             checksums[shading_rel] = shading_sha
                             advance_progress()
