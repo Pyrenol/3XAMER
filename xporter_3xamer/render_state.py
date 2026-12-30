@@ -6,10 +6,23 @@ _RENDERABLE_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT", "LIGHT"}
 class RenderStateBackup:
     """Context manager saving/restoring render settings, visibility, materials, and temp datablocks."""
 
-    def __init__(self, scene, view_layer, all_meshes, unlock_collections: bool = False):
+    def __init__(
+        self,
+        scene,
+        view_layer,
+        all_meshes,
+        unlock_collections: bool = False,
+        suppress_render_window: bool = False,
+    ):
         self.scene = scene
         self.view_layer = view_layer
         self.unlock_collections = unlock_collections
+        self.suppress_render_window = suppress_render_window
+        prefs = getattr(bpy.context, "preferences", None)
+        prefs_view = getattr(prefs, "view", None) if prefs is not None else None
+        self.orig_render_display_type = (
+            getattr(prefs_view, "render_display_type", None) if prefs_view is not None else None
+        )
 
         self.orig_cam = scene.camera
         self.orig_world = scene.world
@@ -34,6 +47,7 @@ class RenderStateBackup:
             "color_depth": img_s.color_depth,
             "exr_codec": img_s.exr_codec,
             "compression": img_s.compression,
+            "quality": img_s.quality,
         }
 
         self.orig_view_transform = scene.view_settings.view_transform
@@ -80,6 +94,11 @@ class RenderStateBackup:
             for col in bpy.data.collections:
                 if col.hide_render:
                     col.hide_render = False
+        if self.suppress_render_window and self.orig_render_display_type is not None:
+            try:
+                bpy.context.preferences.view.render_display_type = "NONE"
+            except (AttributeError, TypeError, ValueError):
+                pass
         return self
 
     def track_object(self, obj):
@@ -208,5 +227,11 @@ class RenderStateBackup:
         cyc.filter_width = self.orig_cycles_filter_width
         cyc.max_bounces = self.orig_cycles_bounces
         cyc.transparent_max_bounces = self.orig_transp_bounces
+
+        if self.suppress_render_window and self.orig_render_display_type is not None:
+            try:
+                bpy.context.preferences.view.render_display_type = self.orig_render_display_type
+            except (AttributeError, TypeError, ValueError):
+                pass
 
         return False

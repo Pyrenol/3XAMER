@@ -3,9 +3,19 @@ import re
 
 from mathutils import Vector
 
-SCHEMA_VERSION_STANDARD = "1.1"
-SCHEMA_VERSION_CUSTOM = "2.0"
-GENERATOR_ID = "3xamer_exporter/2.0.0"
+SCHEMA_VERSION = "3.0"
+GENERATOR_ID = "3xamer_exporter/3.0.0"
+
+CONTAINER_EXT = ".3xamer"
+CONTAINER_MAGIC = b"3XAMER\x00\x01"
+CONTAINER_HEADER_SIZE = 64
+CONTAINER_FLAG_ENTRY_HASHES = 0x01
+
+MIME_CODE_UNKNOWN = 0
+MIME_CODE_PNG = 1
+MIME_CODE_WEBP = 2
+MIME_CODE_JPEG = 3
+MIME_CODE_JSON = 4
 
 AXIS_VECTORS = {
     "-Y": Vector((0.0, -1.0, 0.0)),
@@ -13,6 +23,19 @@ AXIS_VECTORS = {
     "+X": Vector((1.0, 0.0, 0.0)),
     "-X": Vector((-1.0, 0.0, 0.0)),
 }
+
+
+def guess_mime_code(path: str) -> int:
+    lower = path.lower()
+    if lower.endswith(".png"):
+        return MIME_CODE_PNG
+    if lower.endswith(".webp"):
+        return MIME_CODE_WEBP
+    if lower.endswith(".jpg") or lower.endswith(".jpeg"):
+        return MIME_CODE_JPEG
+    if lower.endswith(".json"):
+        return MIME_CODE_JSON
+    return MIME_CODE_UNKNOWN
 
 
 def safe_slug(name: str) -> str:

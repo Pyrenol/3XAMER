@@ -1,10 +1,10 @@
 bl_info = {
     "name": "3XAMER Exporter",
     "author": "Saltaire",
-    "version": (2, 1, 0),
+    "version": (3, 0, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > 3XAMER",
-    "description": "Export aircraft meshes to ST-map views with WebP, thumbnails, and customization layers",
+    "description": "Export aircraft meshes to .3xamer packages with tight framing and non-blocking rendering",
     "category": "Import-Export",
 }
 
@@ -23,9 +23,10 @@ from bpy.props import (
 if "exporter" in locals():
     import importlib
 
-    from . import common, materials, packing, png_writer, render_state, scene_scan
+    from . import common, container, materials, packing, png_writer, render_state, scene_scan
 
     importlib.reload(common)
+    importlib.reload(container)
     importlib.reload(png_writer)
     importlib.reload(packing)
     importlib.reload(materials)
@@ -36,6 +37,15 @@ else:
     from . import exporter, scene_scan
 
 _preview_cache = {"key": None, "data": None}
+
+
+def _tag_view3d_redraw(context):
+    screen = getattr(context, "screen", None)
+    if screen is None:
+        return
+    for area in screen.areas:
+        if area.type == "VIEW_3D":
+            area.tag_redraw()
 
 
 def _layer_coll_signature(layer_coll):
@@ -128,16 +138,54 @@ def _get_cached_preview_info(context, props, cust_coll):
     return _preview_cache["data"]
 
 
+def _format_export_summary(pkg_path, sheet_count, view_count, layer_count, warnings):
+    if layer_count > 0:
+        summary = f"Exported {view_count} views + {layer_count} layer(s) ({sheet_count} UV sheets) to {pkg_path}"
+    else:
+        summary = f"Exported {view_count} views ({sheet_count} UV sheet(s)) to {pkg_path}"
+    if warnings:
+        summary += f" | {len(warnings)} warning(s) - check System Console"
+        for w in warnings:
+            print(f"[3XAMER WARNING] {w}")
+    return summary
+
+
+def _session_kwargs_from_context(context):
+    props = context.scene.xamer_exporter_props
+    return dict(
+        context=context,
+        aircraft_name=props.aircraft_name,
+        output_path=props.output_path,
+        resolution=int(props.resolution),
+        aspect_mode=props.aspect_mode,
+        forward_axis=props.forward_axis,
+        margin_percent=props.margin_percent,
+        shading_samples=props.shading_samples,
+        wrap_uvs=props.wrap_uvs,
+        use_gpu=props.use_gpu,
+        sheet_grouping=props.sheet_grouping,
+        include_shading_pass=props.include_shading_pass,
+        auto_group_from_names=props.auto_group_from_names,
+        has_customization=props.has_customization,
+        customization_collection=props.customization_collection,
+        respect_variant_visibility=props.respect_variant_visibility,
+        use_webp_base=props.use_webp_base,
+        data_map_format=props.data_map_format,
+        skip_occluded_views=props.skip_occluded_views,
+        include_thumbnails=props.include_thumbnails,
+    )
+
+
 class XAMER_Props(bpy.types.PropertyGroup):
     aircraft_name: StringProperty(
         name="Aircraft Name",
         description="Name stored in manifest.json and shown in 3XAMER Viewer",
         default="A319",
     )
-    output_zip: StringProperty(
-        name="Output ZIP",
-        description="Where to save the exported preview package (.zip)",
-        default="//3xamer_preview.zip",
+    output_path: StringProperty(
+        name="Output File",
+        description="Where to save the exported package (.3xamer)",
+        default="//3xamer_preview.3xamer",
         subtype="FILE_PATH",
     )
     sheet_grouping: EnumProperty(
@@ -156,7 +204,7 @@ class XAMER_Props(bpy.types.PropertyGroup):
     )
     has_customization: BoolProperty(
         name="Has Customization",
-        description="Export customization sub-collections as depth-composited layers (schema v2.0)",
+        description="Export customization sub-collections as depth-composited layers",
         default=False,
     )
     customization_collection: PointerProperty(
@@ -172,11 +220,21 @@ class XAMER_Props(bpy.types.PropertyGroup):
     resolution: EnumProperty(
         name="Resolution",
         items=[
-            ("2048", "2K (2048 x 2048)", "Fastest bake, crisp alignment checks"),
-            ("4096", "4K (4096 x 4096)", "Default sharpness and speed balance"),
-            ("8192", "8K (8192 x 8192)", "Ultra-sharp; uses heavy RAM, disk, and GPU VRAM"),
+            ("2048", "2K (2048 x 2048 budget)", "Fastest bake, crisp alignment checks"),
+            ("4096", "4K (4096 x 4096 budget)", "Default sharpness and speed balance"),
+            ("8192", "8K (8192 x 8192 budget)", "Ultra-sharp; uses heavy RAM, disk, and GPU VRAM"),
         ],
-        default="4096",
+        default="2048",
+    )
+    aspect_mode: EnumProperty(
+        name="Framing Ratio",
+        description="How each view removes empty transparent space",
+        items=[
+            ("MATCH_AREA", "Keep Pixel Budget (Sharpest)", "Match total pixel count of the preset so side views get sharper detail in roughly the same render time"),
+            ("FIT_MAX_DIM", "Fit Longest Side (Fastest/Smallest)", "Set the longest edge to the preset resolution and crop the short side for faster exports and smaller files"),
+            ("SQUARE", "Square 1:1 (Legacy)", "Always render square textures with empty padding"),
+        ],
+        default="MATCH_AREA",
     )
     forward_axis: EnumProperty(
         name="Nose Points Toward",
@@ -191,7 +249,7 @@ class XAMER_Props(bpy.types.PropertyGroup):
     )
     margin_percent: FloatProperty(
         name="Frame Margin (%)",
-        default=8.0,
+        default=6.0,
         min=1.0,
         max=40.0,
     )
@@ -217,7 +275,7 @@ class XAMER_Props(bpy.types.PropertyGroup):
     )
     use_webp_base: BoolProperty(
         name="WebP for Base Textures",
-        description="Export base.webp as lossy WebP (q=88) to shrink ZIP size",
+        description="Export base.webp as lossy WebP (q=88) to shrink package size",
         default=True,
     )
     data_map_format: EnumProperty(
@@ -225,7 +283,7 @@ class XAMER_Props(bpy.types.PropertyGroup):
         description="Lossless format for uv_hi, uv_lo, depth, and shading maps",
         items=[
             ("PNG", "PNG (Safe Default)", "Adaptive lossless PNG via custom writer"),
-            ("WEBP_LOSSLESS", "WebP Lossless (q=100)", "Smaller ZIP via Blender native lossless WebP"),
+            ("WEBP_LOSSLESS", "WebP Lossless (q=100)", "Smaller package via Blender native lossless WebP"),
         ],
         default="PNG",
     )
@@ -241,50 +299,119 @@ class XAMER_Props(bpy.types.PropertyGroup):
     )
 
 
-class XAMER_OT_export(bpy.types.Operator):
-    bl_idname = "xamer.export_package"
-    bl_label = "Export 3XAMER ZIP"
-    bl_description = "Exports base aircraft meshes (and optional customization layers) to a 3XAMER ZIP package"
+class XAMER_OT_cancel_export(bpy.types.Operator):
+    bl_idname = "xamer.cancel_export"
+    bl_label = "Cancel Export"
+    bl_description = "Cancel the running 3XAMER export (press Esc to abort the active Cycles render immediately)"
 
     def execute(self, context):
-        props = context.scene.xamer_exporter_props
+        exporter.request_cancel()
+        self.report({"INFO"}, "Cancelling export… (press Esc if a render pass is active)")
+        _tag_view3d_redraw(context)
+        return {"FINISHED"}
+
+
+class XAMER_OT_export(bpy.types.Operator):
+    bl_idname = "xamer.export_package"
+    bl_label = "Export .3xamer"
+    bl_description = "Exports base aircraft meshes (and optional customization layers) to a .3xamer package"
+
+    _timer = None
+    _session = None
+    _last_label = ""
+    _ticking = False
+
+    def _finish_modal(self, context):
+        if self._timer is not None:
+            context.window_manager.event_timer_remove(self._timer)
+            self._timer = None
+        if self._session is not None:
+            self._session.cleanup()
+            self._session = None
+        _tag_view3d_redraw(context)
+
+    def execute(self, context):
+        if exporter.is_export_running():
+            self.report({"WARNING"}, "A 3XAMER export is already running.")
+            return {"CANCELLED"}
         try:
-            zip_path, sheet_count, view_count, layer_count, warnings = exporter.export_aircraft_package(
-                context=context,
-                aircraft_name=props.aircraft_name,
-                output_zip=props.output_zip,
-                resolution=int(props.resolution),
-                forward_axis=props.forward_axis,
-                margin_percent=props.margin_percent,
-                shading_samples=props.shading_samples,
-                wrap_uvs=props.wrap_uvs,
-                use_gpu=props.use_gpu,
-                sheet_grouping=props.sheet_grouping,
-                include_shading_pass=props.include_shading_pass,
-                auto_group_from_names=props.auto_group_from_names,
-                has_customization=props.has_customization,
-                customization_collection=props.customization_collection,
-                respect_variant_visibility=props.respect_variant_visibility,
-                use_webp_base=props.use_webp_base,
-                data_map_format=props.data_map_format,
-                skip_occluded_views=props.skip_occluded_views,
-                include_thumbnails=props.include_thumbnails,
+            summary = _format_export_summary(
+                *exporter.export_aircraft_package(**_session_kwargs_from_context(context))
             )
         except Exception as exc:
             traceback.print_exc()
             self.report({"ERROR"}, f"Export failed: {exc}")
             return {"CANCELLED"}
-
-        if layer_count > 0:
-            summary = f"Exported {view_count} views + {layer_count} layer(s) ({sheet_count} UV sheets) to {zip_path}"
-        else:
-            summary = f"Exported {view_count} views ({sheet_count} UV sheet(s)) to {zip_path}"
-        if warnings:
-            summary += f" | {len(warnings)} warning(s) - check System Console"
-            for w in warnings:
-                print(f"[3XAMER WARNING] {w}")
         self.report({"INFO"}, summary)
         return {"FINISHED"}
+
+    def invoke(self, context, event):
+        if bpy.app.background or context.window is None:
+            return self.execute(context)
+        if exporter.is_export_running():
+            self.report({"WARNING"}, "A 3XAMER export is already running.")
+            return {"CANCELLED"}
+
+        session = exporter.ExportSession(use_async=True, **_session_kwargs_from_context(context))
+        try:
+            session.start()
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Export failed: {exc}")
+            return {"CANCELLED"}
+
+        self._session = session
+        self._last_label = ""
+        self._ticking = False
+        self._timer = context.window_manager.event_timer_add(0.1, window=context.window)
+        context.window_manager.modal_handler_add(self)
+        _tag_view3d_redraw(context)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type == "ESC" and event.value == "PRESS":
+            if self._session is not None:
+                self._session.request_cancel()
+            return {"PASS_THROUGH"}
+
+        if event.type != "TIMER" or self._ticking:
+            return {"PASS_THROUGH"}
+
+        if self._session is None:
+            self._finish_modal(context)
+            return {"CANCELLED"}
+
+        self._ticking = True
+        try:
+            outcome = self._session.tick()
+            if outcome == "FINISHED":
+                summary = _format_export_summary(*self._session.summary_tuple())
+                self._finish_modal(context)
+                self.report({"INFO"}, summary)
+                return {"FINISHED"}
+            if outcome == "CANCELLED":
+                self._finish_modal(context)
+                self.report({"WARNING"}, "3XAMER export cancelled.")
+                return {"CANCELLED"}
+
+            label = self._session.status_label
+            if label != self._last_label:
+                self._last_label = label
+                ws = getattr(context, "workspace", None)
+                if ws is not None:
+                    ws.status_text_set(
+                        f"3XAMER ({self._session.step_idx}/{self._session.total_steps}): {label}"
+                    )
+                _tag_view3d_redraw(context)
+        except Exception as exc:
+            traceback.print_exc()
+            self._finish_modal(context)
+            self.report({"ERROR"}, f"Export failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            self._ticking = False
+
+        return {"PASS_THROUGH"}
 
 
 class XAMER_PT_panel(bpy.types.Panel):
@@ -298,19 +425,32 @@ class XAMER_PT_panel(bpy.types.Panel):
         layout = self.layout
         props = context.scene.xamer_exporter_props
 
+        status = exporter.get_export_status()
+        if status["running"]:
+            box = layout.box()
+            pct = int(round((status["step"] / max(1, status["total"])) * 100))
+            box.label(text=f"Exporting… {pct}% ({status['step']}/{status['total']})", icon="RENDER_ANIMATION")
+            box.label(text=status["label"])
+            box.label(text="Avoid editing objects until finished.", icon="INFO")
+            row = box.row()
+            row.enabled = not status["cancelling"]
+            row.operator(XAMER_OT_cancel_export.bl_idname, icon="CANCEL")
+            return
+
         col = layout.column(align=True)
         col.prop(props, "aircraft_name")
-        col.prop(props, "output_zip")
+        col.prop(props, "output_path")
 
         layout.separator()
         col = layout.column(align=True)
         col.prop(props, "sheet_grouping")
         col.prop(props, "auto_group_from_names")
         col.prop(props, "resolution")
+        col.prop(props, "aspect_mode")
         if props.resolution == "8192":
             warn_box = layout.box()
             warn_box.label(text="8K needs several GB free RAM during bake", icon="ERROR")
-            warn_box.label(text="and a GPU with 8192+ max texture size.")
+            warn_box.label(text="Long edge caps at 8192 px for GPU limits.")
         col.prop(props, "forward_axis")
         col.prop(props, "margin_percent")
         col.prop(props, "include_shading_pass")
@@ -399,6 +539,7 @@ class XAMER_PT_panel(bpy.types.Panel):
 classes = (
     XAMER_Props,
     XAMER_OT_export,
+    XAMER_OT_cancel_export,
     XAMER_PT_panel,
 )
 
@@ -410,6 +551,7 @@ def register():
 
 
 def unregister():
+    exporter.abort_active_export()
     _preview_cache["key"] = None
     _preview_cache["data"] = None
     if hasattr(bpy.types.Scene, "xamer_exporter_props"):

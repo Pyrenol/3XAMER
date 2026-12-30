@@ -39,7 +39,7 @@ def _row_delta_score(cand: np.ndarray) -> np.ndarray:
 def save_rgba8_png(
     filepath: str,
     rgba_uint8_top_down: np.ndarray,
-    compress_level: int = 9,
+    compress_level: int = 6,
 ) -> str:
     """Write a lossless 8-bit PNG (top-down row order) and return its SHA-256 hex digest.
 
