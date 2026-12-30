@@ -38,6 +38,16 @@ A client-side **WebGL2 ST-map aircraft livery viewer** built for **SALTAIRE**. L
 | :---: | :---: |
 | ![Inspect Mode](./docs/examer-preview-sc.png) | ![Config Editor](./docs/examer-config-sc.png) |
 
+## Demo
+
+<p align="center">
+  <a href="https://youtu.be/rbc1WocPybI">
+    <img src="https://img.youtube.com/vi/rbc1WocPybI/hqdefault.jpg" alt="Watch the 3XAMER Viewer demo on YouTube" width="100%" />
+  </a>
+  <br />
+  <sub><em>Click the image above to watch the demo video on YouTube.</em></sub>
+</p>
+
 ## Features
 
 - **100% Client-Side & Offline-Ready:** Runs entirely in the browser using WebGL2 (powered by `twgl.js` and `lru-cache`) and bundles `Inter` plus viewer assets into a single HTML file via `vite-plugin-singlefile`.
